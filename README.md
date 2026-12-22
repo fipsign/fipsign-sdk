@@ -62,6 +62,19 @@ if (!valid) return res.status(503).set('Retry-After', String(retryAfter ?? 5)).e
 
 `fipsign.middleware()` (Express / Fastify) does this for you: 401 for a refused token, 503 (with `Retry-After` when known) for the rest.
 
+## Verifying on your own server
+
+With `localVerify: true`, `verify()` checks tokens in memory, without an API call per token:
+
+```typescript
+const fipsign = new PQAuth({ apiKey: 'pqa_your_api_key', localVerify: true, projectId: 'proj_your_project_id' })
+await fipsign.preloadPublicKey() // optional: fetch the keys at startup
+```
+
+- It does **not** check the revocation list. Where a revoked token must be refused at once, use the default (remote) verification.
+- The project's public keys are renewed every 5 minutes, and never used more than 1 hour after the last successful fetch.
+- After a key rotation, tokens signed with the previous key keep verifying for as long as the server accepts them (1 hour). Learning the new key can take a couple of minutes.
+
 ## When mandate.verify() says no
 
 `mandate.verify()` never throws either. When `result` is `'denied'`, `failure` says whether FIPSign decided or the answer never arrived:
