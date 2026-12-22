@@ -829,17 +829,31 @@ function getMlDsa(algorithm: string) {
   }
 }
 
+// The same answer as POST /verify, apart from the revocation list.
 function verifyLocally(
   token: PQToken,
-  publicKeyB64: string,
+  keys: ProjectKeys,
   expectedProjectId: string
 ): TokenPayload {
-  const mlDsa     = getMlDsa(token.algorithm)
-  const publicKey = fromBase64(publicKeyB64)
-  const signature = fromBase64(token.signature)
-  const message   = new TextEncoder().encode(token.payload)
-  const isValid = mlDsa.verify(signature, message, publicKey)
-  if (!isValid) {
+  if (typeof token.payload !== 'string' || typeof token.signature !== 'string') {
+    throw new PQAuthError('Invalid token — payload and signature must be strings', 'INVALID_TOKEN')
+  }
+  const mlDsa = getMlDsa(token.algorithm)
+  let signature: Uint8Array
+  try {
+    signature = fromBase64(token.signature)
+  } catch {
+    throw new PQAuthError('Invalid token — signature is not valid base64', 'INVALID_TOKEN')
+  }
+  // FIPSign accepts a signature in one written form only, so this does too.
+  if (toBase64(signature) !== token.signature) {
+    throw new PQAuthError('Invalid token — signature must be standard base64 with padding and no line breaks', 'INVALID_TOKEN')
+  }
+  const message = new TextEncoder().encode(token.payload)
+  // The current key, then the ones retired by a rotation that are still accepted.
+  const now = Math.floor(Date.now() / 1000)
+  const publicKeys = [keys.current, ...keys.retired.filter(k => k.expiresAt > now).map(k => k.publicKey)]
+  if (!publicKeys.some(publicKey => mlDsa.verify(signature, message, fromBase64(publicKey)))) {
     throw new PQAuthError(
       'Invalid signature — token was tampered with or not issued by this server',
       'INVALID_SIGNATURE'
@@ -851,7 +865,6 @@ function verifyLocally(
   } catch {
     throw new PQAuthError('Invalid token payload — not valid UTF-8 JSON', 'INVALID_PAYLOAD')
   }
-  const now = Math.floor(Date.now() / 1000)
   if (payload.exp < now) {
     throw new PQAuthError(`Token expired ${now - payload.exp} seconds ago`, 'TOKEN_EXPIRED')
   }
@@ -1585,13 +1598,88 @@ export function verifyMandateExport(pages: unknown, options: MandateKeyOptions =
   return runExportCheck(pages, options, 'strict')
 }
 
-// ─── PQAuth client ────────────────────────────────────────────────────────────
+// ─── Public keys for local verification ──────────────────────────────────────
 
-interface CachedKey {
-  publicKey:  string
-  fetchedAt:  number
-  ttlSeconds: number
+// The keys of the project, as GET /public-key lists them.
+interface ProjectKeys {
+  current: string
+  /** Retired by a rotation and still accepted, until `expiresAt` (Unix seconds). */
+  retired: { publicKey: string; expiresAt: number }[]
 }
+
+function isRetiredKey(key: unknown): key is ProjectKeys['retired'][number] {
+  const k = key as { publicKey?: unknown; expiresAt?: unknown } | null
+  return typeof k?.publicKey === 'string' && typeof k.expiresAt === 'number'
+}
+
+const KEY_RENEW_MS   = 5 * 60_000    // ask for the keys again after this
+const KEY_MAX_AGE_MS = 60 * 60_000   // never verify with keys older than this, even if FIPSign does not answer
+const KEY_ASK_GAP_MS = 30_000        // the least time between two requests made while there are keys to work with
+
+/**
+ * Keeps the keys local verification trusts. Anyone can send a token with a bad signature, so nothing a token says may
+ * throw the keys away or cause one request per token: that uses up the rate limit of /public-key and leaves the
+ * application unable to verify anything.
+ */
+class ProjectKeyCache {
+  private keys?:    ProjectKeys
+  private loadedAt  = 0           // when the request that brought `keys` started
+  private askedAt   = 0           // when the last request started
+  private failure?: unknown       // why the last request failed, until one works
+  private request?: Promise<ProjectKeys>
+
+  constructor(private readonly load: () => Promise<ProjectKeys>) {}
+
+  /** The keys to verify with now. Throws when there are none that can be trusted. */
+  async get(): Promise<ProjectKeys> {
+    const keys = this.keys
+    const age  = Date.now() - this.loadedAt
+    if (!keys || age >= KEY_MAX_AGE_MS) return this.ask()
+    // Due for renewal and still good: a renewal that fails keeps them.
+    if (age >= KEY_RENEW_MS && this.mayAsk()) return this.ask().catch(() => keys)
+    return keys
+  }
+
+  /**
+   * For a signature that matches none of `tried`: newer keys, or undefined when `tried` was asked for too recently to
+   * ask again. Throws when the keys could not be confirmed, because then it is not known that the token is bad.
+   */
+  async newerThan(tried: ProjectKeys): Promise<ProjectKeys | undefined> {
+    if (this.keys !== tried) return this.keys     // renewed while this token was being checked
+    if (this.request || this.mayAsk()) return this.ask()
+    if (this.failure) throw this.failure
+    return undefined
+  }
+
+  private mayAsk(): boolean {
+    return Date.now() - this.askedAt >= KEY_ASK_GAP_MS
+  }
+
+  // One request at a time, shared by everyone waiting for it.
+  private ask(): Promise<ProjectKeys> {
+    if (!this.request) {
+      const startedAt = Date.now()
+      this.askedAt = startedAt
+      this.request = this.load()
+        .then(
+          keys => {
+            this.keys     = keys
+            this.loadedAt = startedAt
+            this.failure  = undefined
+            return keys
+          },
+          err => {
+            this.failure = err
+            throw err
+          }
+        )
+        .finally(() => { this.request = undefined })
+    }
+    return this.request
+  }
+}
+
+// ─── PQAuth client ────────────────────────────────────────────────────────────
 
 export class PQAuth {
   private readonly apiKey:      string
@@ -1599,8 +1687,7 @@ export class PQAuth {
   private readonly timeout:     number
   private readonly localVerify: boolean
   private readonly projectId?:  string  // ← NUEVO
-  private cachedKey:            CachedKey | null = null
-  private readonly keyTTL =     3600
+  private readonly publicKeys = new ProjectKeyCache(() => this.fetchPublicKeys())
 
   constructor(options: PQAuthOptions | string) {
     if (typeof options === 'string') {
@@ -1682,15 +1769,9 @@ export class PQAuth {
     return data
   }
 
-  // ── Private: public key with cache ──────────────────────────────────────────
+  // ── Private: the project's public keys ─────────────────────────────────────
 
-  private async getPublicKey(): Promise<string> {
-    const now = Math.floor(Date.now() / 1000)
-
-    if (this.cachedKey && (now - this.cachedKey.fetchedAt) < this.cachedKey.ttlSeconds) {
-      return this.cachedKey.publicKey
-    }
-
+  private async fetchPublicKeys(): Promise<ProjectKeys> {
     const controller = new AbortController()
     const timer      = setTimeout(() => controller.abort(), this.timeout)
 
@@ -1702,11 +1783,13 @@ export class PQAuth {
           { retryAfter: parseRetryAfter(res.headers?.get?.('Retry-After')) }
         )
       }
-      const data = await res.json() as { publicKey: string }
+      const data = await res.json() as { publicKey: string; retiredKeys?: unknown }
       if (!data.publicKey) throw new PQAuthError('Public key response missing publicKey field', 'NETWORK_ERROR')
 
-      this.cachedKey = { publicKey: data.publicKey, fetchedAt: now, ttlSeconds: this.keyTTL }
-      return data.publicKey
+      return {
+        current: data.publicKey,
+        retired: Array.isArray(data.retiredKeys) ? data.retiredKeys.filter(isRetiredKey) : [],
+      }
     } catch (err) {
       if (err instanceof PQAuthError && err.status !== undefined) throw err   // the failed answer above, as it is
       if (err instanceof Error && err.name === 'AbortError') {
@@ -1753,7 +1836,9 @@ export class PQAuth {
    * ('rate_limited', 'quota_exhausted', 'unavailable'; see VerifyFailure). Decide on `failure`, not on
    * the text of `error`. Only 'rejected' means the token is bad.
    *
-   * If localVerify: true, verification happens entirely in memory (~1ms, no API call).
+   * If localVerify: true, verification happens in memory, without an API call per token. The project's public keys are
+   * fetched from FIPSign, renewed every 5 minutes and never used more than 1 hour after the last successful fetch.
+   * After a key rotation, tokens signed with the previous key keep verifying for as long as the server accepts them.
    * Local verification does not check the revocation list — use remote verification
    * for sensitive operations such as payments or admin actions.
    *
@@ -1792,32 +1877,27 @@ export class PQAuth {
     }
   }
 
-private async verifyLocal(token: PQToken): Promise<VerifyResult> {
-  try {
-    const publicKey = await this.getPublicKey()
-    const payload   = verifyLocally(token, publicKey, this.projectId!)
-    return { valid: true, payload, local: true }
-  } catch (err) {
-    if (err instanceof PQAuthError && err.code === 'INVALID_SIGNATURE') {
-      // Key may have rotated — clear cache and retry once
-      this.cachedKey = null
+  private async verifyLocal(token: PQToken): Promise<VerifyResult> {
+    try {
+      const keys = await this.publicKeys.get()
+      let payload: TokenPayload
       try {
-        const publicKey = await this.getPublicKey()
-        const payload   = verifyLocally(token, publicKey, this.projectId!)
-        return { valid: true, payload, local: true }
-      } catch (retryErr) {
-        // The key could not be refreshed, so it is not known whether the token is bad: say that, not "invalid".
-        if (isNoAnswer(retryErr)) return noAnswerResult(retryErr)
-        /* Still invalid after key refresh — genuinely bad token */
+        payload = verifyLocally(token, keys, this.projectId!)
+      } catch (err) {
+        if (!(err instanceof PQAuthError && err.code === 'INVALID_SIGNATURE')) throw err
+        // The project may have rotated its keys since these were asked for.
+        const newer = await this.publicKeys.newerThan(keys)
+        if (!newer) throw err
+        payload = verifyLocally(token, newer, this.projectId!)
       }
+      return { valid: true, payload, local: true }
+    } catch (err) {
+      // The keys could not be fetched: nothing was checked.
+      if (isNoAnswer(err)) return noAnswerResult(err)
+      const message = err instanceof PQAuthError ? err.message : 'Unknown error'
+      return { valid: false, payload: null, error: message, local: true, failure: 'rejected' }
     }
-    // The public key could not be fetched: nothing was checked.
-    if (isNoAnswer(err)) return noAnswerResult(err)
-    // All other errors reach here: INVALID_SIGNATURE (post-retry), TOKEN_EXPIRED, ISSUER_MISMATCH, etc.
-    const message = err instanceof PQAuthError ? err.message : 'Unknown error'
-    return { valid: false, payload: null, error: message, local: true, failure: 'rejected' }
   }
-}
 
   // ── revoke() ────────────────────────────────────────────────────────────────
 
@@ -2615,7 +2695,7 @@ getCrl: async (): Promise<CaGetCrlResult> => {
    * await pqauth.preloadPublicKey()
    */
   async preloadPublicKey(): Promise<void> {
-    await this.getPublicKey()
+    await this.publicKeys.get()
   }
 
   // ── health() ─────────────────────────────────────────────────────────────────
