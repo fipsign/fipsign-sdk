@@ -25,6 +25,11 @@ async function test(name, run) {
 
 // ─── The stub FIPSign ────────────────────────────────────────────────────────
 
+// The claims of either form of token: the object of sign() or a JWT.
+const claimsOf = t => JSON.parse(typeof t === 'string'
+  ? Buffer.from(t.split('.')[1], 'base64url').toString('utf8')
+  : Buffer.from(t.payload, 'base64').toString('utf8'))
+
 let requests = []
 const stub = createServer((req, res) => {
   const chunks = []
@@ -38,7 +43,7 @@ const stub = createServer((req, res) => {
           token: { payload: Buffer.from(JSON.stringify(body)).toString('base64'), signature: 'AAAA', algorithm: 'ML-DSA-65', issuedAt: 1 },
           meta: {}, usage: {},
         }
-      : { success: true, valid: true, payload: JSON.parse(Buffer.from(body.token.payload, 'base64').toString('utf8')) }
+      : { success: true, valid: true, payload: claimsOf(body.token) }
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify(reply))
   })
@@ -146,6 +151,44 @@ await test('byte arrays hash as they did in 0.21.0, and plain objects of another
   assert.equal(await hash(new Uint8Array(0)), await hash({}))
   assert.equal(await hash(runInNewContext('({})')), await hash({}))
   assert.equal(await hash(Object.create(null)), await hash({}))
+})
+
+// ─── middleware() ────────────────────────────────────────────────────────────
+
+const bearer = t => typeof t === 'string' ? t : Buffer.from(JSON.stringify(t)).toString('base64')
+const jwt    = payload => 'eyJhbGciOiJNTC1EU0EtNjUifQ.' + Buffer.from(JSON.stringify(payload)).toString('base64url') + '.AAAA'
+
+// What middleware() does with a Bearer token: the status and body it answers, or the user it lets in.
+async function logIn(t) {
+  const req = { headers: { authorization: 'Bearer ' + bearer(t) } }
+  const out = { status: 200, body: undefined, user: undefined }
+  const res = { status: code => (out.status = code, res), json: body => { out.body = body; return res }, setHeader() {} }
+  await pq.middleware()(req, res, () => { out.user = req.user })
+  return out
+}
+
+await test('middleware() does not take a zes token as a login', async () => {
+  const tokens = {
+    'from zes.sign()':                (await pq.zes.sign(record)).token,
+    'unsalted':                       (await pq.zes.sign(record, { salted: false })).token,
+    'signed by hand, without zes':    token({ sub: 'zes:abc' }),
+    'with zes: true and another sub': token({ sub: 'user_123', zes: true }),
+    'as a JWT':                       jwt({ sub: 'zes:abc', zes: true }),
+  }
+  for (const [name, t] of Object.entries(tokens)) {
+    const r = await logIn(t)
+    const error = 'This is a zes token, not a login token. Check it with zes.verify()'
+    assert.deepEqual([r.status, r.user, r.body], [401, undefined, { error }], name)
+  }
+})
+
+await test('middleware() still lets login tokens in', async () => {
+  for (const payload of [{ sub: 'user_123' }, { sub: 'amazes:7' }, { sub: 'user_123', zes: false }, { role: 'admin' }]) {
+    for (const t of [token(payload), jwt(payload)]) {
+      const r = await logIn(t)
+      assert.deepEqual([r.status, r.user], [200, payload])
+    }
+  }
 })
 
 stub.close()
