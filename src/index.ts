@@ -885,6 +885,12 @@ async function zesSaltedHash(salt: string, text: string): Promise<string> {
   return toHex(new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(text))))
 }
 
+// A zes token is a proof about a piece of data. For the server it is a normal token, so what tells it apart is
+// what zes.sign() puts in it: `zes: true`, and `sub` = 'zes:<hash>' (the only mark when signing by hand).
+function isZesPayload(payload: TokenPayload): boolean {
+  return payload.zes === true || (typeof payload.sub === 'string' && payload.sub.startsWith('zes:'))
+}
+
 // A token payload is JSON text carried as base64 of its UTF-8 bytes (this is what the server does).
 // atob()/btoa() alone only handle Latin-1, so accents, € or emoji would come out garbled or throw.
 function encodePayloadJson(json: string): string {
@@ -2841,6 +2847,10 @@ getCrl: async (): Promise<CaGetCrlResult> => {
    * when the wait is known, so the user is not logged out for something that is not their fault.
    * To log the real cause, call verify() yourself and read `error` and `failure`.
    *
+   * A zes token (`zes: true`, or a `sub` starting with 'zes:') is refused with 401: it is a proof about data,
+   * handed to whoever has to check that data, and must not work as a login. verify() does accept it, so if you
+   * check logins with verify() yourself, refuse those two marks there too.
+   *
    * @example
    * app.use('/api', pqauth.middleware())
    */
@@ -2880,6 +2890,10 @@ getCrl: async (): Promise<CaGetCrlResult> => {
         // FIPSign could not check the token: it is not to blame, so not a 401 (the app would log the user out).
         if (result.retryAfter !== undefined) res.setHeader?.('Retry-After', String(result.retryAfter))
         return res.status(503).json({ error: 'Authentication service temporarily unavailable' })
+      }
+
+      if (isZesPayload(result.payload!)) {
+        return res.status(401).json({ error: 'This is a zes token, not a login token. Check it with zes.verify()' })
       }
 
       req.user = result.payload!

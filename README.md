@@ -216,6 +216,7 @@ if (!valid || !dataMatches) throw new Error('invalid or altered')
 - **The salt.** The hash is HMAC-SHA256 of the data, keyed with a random salt that is not in the token and is never sent to the API. Without it, whoever sees the token cannot find the data by trying guesses. Keep it as you keep the data: whoever needs to check the data needs the salt.
 - **What is hashed.** The data as JSON, keys sorted. Values JSON cannot carry (`ArrayBuffer`, `Blob`, `File`, `Map`, `Set`) are refused with `UNHASHABLE_DATA`. For a file, pass `new Uint8Array(await file.arrayBuffer())`, or a hash of the file as a string.
 - **Lifetime.** A zes token is a normal token: it expires (1 hour by default, 24 hours at most) and can be revoked.
+- **Not a login token.** Since 0.24.0, `middleware()` answers 401 to a zes token: it is a proof about data, and whoever receives it to check that data must not get into your app with it. `verify()` does accept it, so if you check logins with `verify()` yourself, refuse a payload with `zes: true` or a `sub` starting with `zes:`.
 
 **Upgrading from 0.21.0 or older**
 
