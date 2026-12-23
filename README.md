@@ -171,6 +171,32 @@ The signature covers `generatedAt`, so an old list cannot pass as a new one, but
 
 ---
 
+## Sign data without sending it (zes)
+
+`zes.sign()` hashes your data on your machine and signs only the hash. The data never reaches the API.
+
+```ts
+const record = { patient: 'Jane Doe', diagnosis: 'confidential' }
+
+const { token, salt } = await pq.zes.sign(record)
+// Store `token` and `salt` next to the record.
+
+const { valid, dataMatches } = await pq.zes.verify(token, record, salt)
+if (!valid || !dataMatches) throw new Error('invalid or altered')
+```
+
+- **The salt.** The hash is HMAC-SHA256 of the data, keyed with a random salt that is not in the token and is never sent to the API. Without it, whoever sees the token cannot find the data by trying guesses. Keep it as you keep the data: whoever needs to check the data needs the salt.
+- **What is hashed.** The data as JSON, keys sorted. Values JSON cannot carry (`ArrayBuffer`, `Blob`, `File`, `Map`, `Set`) are refused with `UNHASHABLE_DATA`. For a file, pass `new Uint8Array(await file.arrayBuffer())`, or a hash of the file as a string.
+- **Lifetime.** A zes token is a normal token: it expires (1 hour by default, 24 hours at most) and can be revoked.
+
+**Upgrading from 0.21.0 or older**
+
+- `zes.sign()` now salts by default: store the `salt` it returns and pass it to `zes.verify()`, which throws `MISSING_SALT` without it. Tokens you already have need no salt.
+- Older versions cannot verify salted tokens. If one service signs and another verifies, upgrade the one that verifies first.
+- `zes.sign(data, { salted: false })` keeps the old plain SHA-256. Use it only for data nobody can guess.
+- Objects with `toJSON()` (ORM records, decimal types) are now hashed as what it returns. A token signed over one with an older version may not match any more.
+- **Important:** in 0.21.0 and older, every `ArrayBuffer`, `Blob`, `File`, `Map` and `Set` had the same hash, and every `Date` too. A token signed over such a value does not prove what it was, and it no longer verifies with it. Sign that data again.
+
 ## Why ML-DSA-65?
 
 JWT with RS256/ES256 and standard OAuth tokens rely on ECDSA or RSA — both breakable by Shor's algorithm on a sufficiently powerful quantum computer. ML-DSA-65 is based on lattice problems (Module-LWE / Module-SIS) with no known quantum speedup. Standardized by NIST in August 2024 as FIPS 204.

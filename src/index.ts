@@ -802,9 +802,68 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary)
 }
 
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+}
+
 async function sha256Hex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
-  return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('')
+  return toHex(new Uint8Array(digest))
+}
+
+// ─── zes: what is hashed, and how ────────────────────────────────────────────
+
+// The `zesAlg` claim of a salted zes token. A zes token without it is unsalted (SHA-256 of the data).
+const ZES_SALTED_ALGORITHM = 'HMAC-SHA256'
+const ZES_SALT_BYTES = 32
+
+// The text zes hashes: `data` as JSON with the keys of every object sorted. Like JSON.stringify, it takes
+// objects with toJSON() as what that returns (a Date is its ISO string); byte arrays (Uint8Array, Buffer)
+// are the exception and are written index by index.
+//
+// Throws for a value that JSON cannot carry. An ArrayBuffer, a Blob, a File, a Map or a Set are all written
+// as {}: every one of them would have the same hash, whatever it holds.
+function zesText(data: unknown): string {
+  const prepare = (value: unknown, key: string): unknown => {
+    if (value !== null && typeof value === 'object' && !ArrayBuffer.isView(value)) {
+      const { toJSON } = value as { toJSON?: unknown }
+      if (typeof toJSON === 'function') value = toJSON.call(value, key)
+    }
+    if (Array.isArray(value)) return value.map((item, i) => prepare(item, String(i)))
+    if (value === null || typeof value !== 'object') return value
+
+    const source = value as Record<string, unknown>
+    const keys   = Object.keys(source).sort()
+    const proto  = Object.getPrototypeOf(source)
+    // A plain object, also one made in another frame or vm context.
+    const plain     = proto === null || Object.getPrototypeOf(proto) === null
+    const byteArray = ArrayBuffer.isView(source) && 'length' in source
+    if (!plain && !byteArray && keys.length === 0) {
+      throw new PQAuthError(
+        `zes cannot hash this value (${Object.prototype.toString.call(source).slice(8, -1)}): JSON cannot carry what is inside. ` +
+        'Pass plain data; for a file, pass new Uint8Array(buffer) or a hash of the file as a string.',
+        'UNHASHABLE_DATA'
+      )
+    }
+    // Without a prototype, so that a key called "__proto__" is an ordinary key and is hashed too.
+    const sorted: Record<string, unknown> = Object.create(null)
+    for (const k of keys) sorted[k] = prepare(source[k], k)
+    return sorted
+  }
+
+  const text = JSON.stringify(prepare(data, ''))
+  if (text === undefined) {
+    throw new PQAuthError('zes cannot hash undefined, a function or a symbol', 'UNHASHABLE_DATA')
+  }
+  return text
+}
+
+// HMAC-SHA256 of the text, keyed with the salt (hex). Without the salt nobody can test guesses of the data.
+async function zesSaltedHash(salt: string, text: string): Promise<string> {
+  const saltBytes = new Uint8Array(ZES_SALT_BYTES)
+  for (let i = 0; i < ZES_SALT_BYTES; i++) saltBytes[i] = parseInt(salt.slice(2 * i, 2 * i + 2), 16)
+  const key = await crypto.subtle.importKey('raw', saltBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  return toHex(new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(text))))
 }
 
 // A token payload is JSON text carried as base64 of its UTF-8 bytes (this is what the server does).
@@ -2592,44 +2651,82 @@ getCrl: async (): Promise<CaGetCrlResult> => {
    * Zero-Exposure Signing — hash sensitive data locally and sign only the
    * hash. The original data never reaches the API.
    *
+   * The hash is salted: sign() returns a random `salt` that is not part of the
+   * token and is never sent to the API. Store it next to the data and pass it to
+   * verify(). Without it, whoever sees the token cannot find the data by trying
+   * guesses (a name, a diagnosis, an amount).
+   *
    * Uses the standard sign()/verify() under the hood — this is a convenience
    * wrapper, not a different endpoint. Revocation and everything else work
    * exactly like any other token: use pqauth.revoke(token) directly, there
    * is no zes.revoke().
    *
    * @example — sign
-   * const { token, hash } = await pqauth.zes.sign({ patient: 'Jane Doe', diagnosis: 'confidential' })
+   * const { token, salt } = await pqauth.zes.sign({ patient: 'Jane Doe', diagnosis: 'confidential' })
+   * // store token and salt next to the record
    *
    * @example — verify
-   * const { valid, dataMatches } = await pqauth.zes.verify(token, originalData)
+   * const { valid, dataMatches } = await pqauth.zes.verify(token, originalData, salt)
    * if (!valid || !dataMatches) return reject('invalid or tampered')
    */
   readonly zes = {
 
     /**
-     * Hashes `data` locally with SHA-256 (keys sorted recursively for a
-     * deterministic hash regardless of key order) and signs only the hash.
-     * Costs 1 token, same as a regular sign() call.
+     * Hashes `data` locally (keys sorted recursively for a deterministic result
+     * regardless of key order) and signs only the hash. Costs 1 token, same as
+     * a regular sign() call.
+     *
+     * The result has `hash` (what was signed) and `salt`. With `salted: false`
+     * the hash is a plain SHA-256 of the data and there is no salt: use it only
+     * for data nobody can guess, or for verifiers on fipsign-sdk 0.21.0 or older.
      */
-    sign: async (data: unknown, options?: { expiresInSeconds?: number }): Promise<SignResult & { hash: string }> => {
-      const hash   = await sha256Hex(canonicalizeForSigning(data))
+    sign: async (
+      data: unknown,
+      options?: { expiresInSeconds?: number; salted?: boolean }
+    ): Promise<SignResult & { hash: string; salt?: string }> => {
+      const text = zesText(data)
+      const salt = options?.salted === false ? undefined : toHex(crypto.getRandomValues(new Uint8Array(ZES_SALT_BYTES)))
+      const hash = salt === undefined ? await sha256Hex(text) : await zesSaltedHash(salt, text)
       const result = await this.sign({
         sub: 'zes:' + hash,
         zes: true,
+        ...(salt !== undefined ? { zesAlg: ZES_SALTED_ALGORITHM } : {}),
         ...(options?.expiresInSeconds !== undefined ? { expiresInSeconds: options.expiresInSeconds } : {}),
       })
-      return { ...result, hash }
+      return { ...result, hash, ...(salt !== undefined ? { salt } : {}) }
     },
 
     /**
-     * Re-hashes `data` locally and verifies the token, confirming the hash
-     * inside the token matches `data`. `data` is never sent to the API.
+     * Verifies the token and confirms that the hash inside it matches `data`.
+     * `data` and `salt` are never sent to the API.
+     *
+     * `salt` is the one sign() returned. Unsalted tokens (signed with
+     * `salted: false`, or by fipsign-sdk 0.21.0 or older) need none.
+     * Throws PQAuthError `MISSING_SALT` for a valid salted token without it, and
+     * `UNHASHABLE_DATA` for data JSON cannot carry. A wrong salt is just a
+     * mismatch.
      */
-    verify: async (token: PQToken, data: unknown): Promise<VerifyResult & { dataMatches: boolean }> => {
-      const hash        = await sha256Hex(canonicalizeForSigning(data))
-      const result      = await this.verify(token)
-      const dataMatches = result.valid && result.payload?.sub === 'zes:' + hash
-      return { ...result, dataMatches }
+    verify: async (token: PQToken, data: unknown, salt?: string): Promise<VerifyResult & { dataMatches: boolean }> => {
+      const text   = zesText(data)
+      const result = await this.verify(token)
+      if (!result.valid || !result.payload) return { ...result, dataMatches: false }
+
+      let hash: string | undefined
+      const algorithm = result.payload.zesAlg
+      if (algorithm === undefined) {
+        hash = await sha256Hex(text)
+      } else if (algorithm === ZES_SALTED_ALGORITHM) {
+        if (!salt) {
+          throw new PQAuthError(
+            'This zes token is salted: pass the salt that zes.sign() returned, as zes.verify(token, data, salt)',
+            'MISSING_SALT'
+          )
+        }
+        if (/^[0-9a-f]{64}$/.test(salt)) hash = await zesSaltedHash(salt, text)
+      } else {
+        return { ...result, dataMatches: false, error: `Unknown zes algorithm "${String(algorithm)}" — update fipsign-sdk` }
+      }
+      return { ...result, dataMatches: hash !== undefined && result.payload.sub === 'zes:' + hash }
     },
   }
 
