@@ -599,6 +599,11 @@ export interface MandateListOptions {
   /** Only the mandates of this agent, or of this issuer (both: only those that match both). */
   agentId?:  string
   issuedBy?: string
+  /**
+   * Only the mandates that are in this status now, as each one reports it: a mandate cut by revokeAll() or by an emergency
+   * key rotation is `'revoked'`, and one whose time is over is `'expired'` for the day it stays listed.
+   */
+  status?:   MandateStatus
   /** Page size. The server validates it (it sets the default and the maximum). */
   limit?:  number
   /** The `nextCursor` of the previous page, exactly as received. Omit it for the first page. */
@@ -2904,6 +2909,7 @@ getCrl: async (): Promise<CaGetCrlResult> => {
       const params = new URLSearchParams()
       if (options?.agentId  !== undefined) params.set('agentId',  options.agentId)
       if (options?.issuedBy !== undefined) params.set('issuedBy', options.issuedBy)
+      if (options?.status !== undefined) params.set('status', options.status)
       if (options?.limit  !== undefined) params.set('limit',  String(options.limit))
       if (options?.cursor !== undefined) params.set('cursor', options.cursor)
       const query = params.toString()
@@ -2917,6 +2923,7 @@ getCrl: async (): Promise<CaGetCrlResult> => {
      * @example
      * for await (const m of pqauth.mandate.listAll()) console.log(m.id, m.status)
      * for await (const m of pqauth.mandate.listAll({ agentId: 'payer' })) console.log(m.id)
+     * for await (const m of pqauth.mandate.listAll({ status: 'active' })) console.log(m.id)
      */
     listAll: (options?: Omit<MandateListOptions, 'cursor'>): AsyncGenerator<Mandate, void, undefined> =>
       this.iterateMandates(options),

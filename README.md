@@ -133,7 +133,7 @@ await fipsign.mandate.void(mandate.id, { idempotencyKey: 'invoice-4821' })
 await fipsign.mandate.revokeAll({ agentId: 'payer' }, { reason: 'key leaked' })    // or { issuedBy }
 ```
 
-Without `decimals` amounts are integers (`budgetTotal: 100`, cost `1`). `narrow()` only ever lowers: `narrow(id, ['pay'])` or `narrow(id, { budgetTotal: '100', limits: { pay: { maxPerCall: '10' } } })`. `list()` and `listAll()` take `agentId` and `issuedBy`. A mandate whose time is over reads as `status: 'expired'`.
+Without `decimals` amounts are integers (`budgetTotal: 100`, cost `1`). `narrow()` only ever lowers: `narrow(id, ['pay'])` or `narrow(id, { budgetTotal: '100', limits: { pay: { maxPerCall: '10' } } })`. `list()` and `listAll()` take `agentId`, `issuedBy` and `status` (`'active'`, `'suspended'`, `'revoked'` or `'expired'`): `listAll({ status: 'active' })` is what your agents can do right now. A mandate whose time is over reads as `status: 'expired'`.
 
 **Changed in 0.27.0.** `budgetTotal: 0` is now a budget of nothing (use `null` for no limit), `budgetRemaining` is `null` when there is no limit, and in TypeScript the amounts are typed `number | string | null`.
 
