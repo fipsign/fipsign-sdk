@@ -35,10 +35,16 @@ const ser = v => Array.isArray(v) ? '[' + v.map(ser).join(',') + ']'
 // ─── A stub FIPSign ──────────────────────────────────────────────────────────
 
 let answer = {}, status = 200, requests = 0
+let route = null            // answers by address, when a test needs more than one list
+const asked = []
 const stub = createServer((req, res) => {
   requests++
+  asked.push(req.url)
   req.resume()
-  req.on('end', () => { res.statusCode = status; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(answer)) })
+  req.on('end', () => {
+    const reply = route ? route(new URL(req.url, 'http://stub')) : { status, body: answer }
+    res.statusCode = reply.status; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(reply.body))
+  })
 })
 await new Promise(r => stub.listen(0, '127.0.0.1', r))
 const client = () => new PQAuth({ apiKey: 'pqa_' + '0'.repeat(64), baseUrl: `http://127.0.0.1:${stub.address().port}` })
@@ -188,6 +194,19 @@ await refused('and after that the answer is no', old, 'CRL_UNAVAILABLE', sdk)
 Date.now = realNow
 
 await refused('no list at all: no', live(), 'CRL_UNAVAILABLE', client())
+sdk = client()
+status = 200; answer = listOf([])
+await sdk.ca.authenticate(live())
+status = 500; answer = { success: false, error: 'boom' }; requests = 0
+later(400)
+await sdk.ca.authenticate(live())
+await sdk.ca.authenticate(live())
+check('a renewal that failed is not retried on every call', requests === 1, `${requests} requests`)
+later(431)
+await sdk.ca.authenticate(live())
+check('but 30 seconds later it is', requests === 2, `${requests} requests`)
+Date.now = realNow
+
 status = 200; answer = listOf([], now() - 7200)
 await refused('a list signed two hours ago is too old', live(), 'CRL_TOO_OLD', client())
 
@@ -205,6 +224,95 @@ check('a missing argument', code === 'INVALID_ARGUMENT')
 
 status = 200; answer = { success: true, caId: 'ca_test', subject: 'Test CA', format: 'pqcert', expiresAt: root.expiresAt, rootCertificate: root }
 check('getRoot() returns the root certificate', (await client().ca.getRoot()).rootCertificate.id === 'ca_test')
+
+// ─── ML-DSA-87 ───────────────────────────────────────────────────────────────
+
+const signError = options => { try { signChallenge(options); return null } catch (e) { return e.code } }
+
+for (const format of ['pqcert', 'x509']) {
+  const f = FX.mldsa87[format]
+  console.log(BOLD + `\nML-DSA-87, ${format}` + RESET)
+  const who = await pq.ca.authenticate(attempt(f, f.good))
+  check('the holder of a certificate of an ML-DSA-87 CA is recognized', who.valid === true && who.subject === 'door-87' && who.publicKey === f.good.publicKey, JSON.stringify(who).slice(0, 300))
+  check('with its key given as the 32-byte seed too', (await pq.ca.authenticate(attempt(f, f.seeded))).valid === true)
+  for (const [sdkName, answered] of Object.entries(f.answers ?? {})) {
+    const r = await pq.ca.authenticate({ ...attempt(f, f.seeded), ...answered })
+    check(`the ML-DSA-87 answer of a device that runs the ${sdkName} SDK is recognized`, r.valid === true && r.subject === 'door-89', JSON.stringify(r).slice(0, 200))
+  }
+  await refused('a revoked one', attempt(f, f.revoked), 'CERT_REVOKED')
+  await refused('the answer to another challenge', attempt(f, f.good, { challenge: createChallenge() }), 'INVALID_SIGNATURE')
+  await refused('the root of an ML-DSA-65 CA', attempt(f, f.good, { rootCertificate: FX[format].root }), 'INVALID_CERT')
+  check('an ML-DSA-65 key cannot answer for an ML-DSA-87 certificate',
+    signError({ certificate: f.good.certificate, secretKey: FX[format].good.secretKey, challenge: 'c', audience: 'a' }) === 'INVALID_SECRET_KEY')
+  check('the list verifies with verifyCrl()', (await pq.ca.verifyCrl(f.crl, f.root)).valid === true)
+  check('and not with the root of another CA', (await pq.ca.verifyCrl(f.crl, FX[format].root)).valid === false)
+  const alone = format === 'pqcert' ? pq.ca.verifyCert(f.good.certificate, f.root) : await pq.ca.verifyX509Cert(f.good.certificate, f.root)
+  check('the certificate alone verifies', alone.valid === true && alone.certId === f.good.certId, JSON.stringify(alone).slice(0, 200))
+}
+
+const big = await generateKeyPair({ algorithm: 'ML-DSA-87' })
+check('generateKeyPair(): ML-DSA-87 keys', unb64(big.publicKey).length === 2592 && unb64(big.secretKey).length === 4896)
+check('and ML-DSA-65 by default', unb64((await generateKeyPair()).publicKey).length === 1952)
+let badAlgorithm
+try { await generateKeyPair({ algorithm: 'ML-DSA-44' }) } catch (e) { badAlgorithm = e.code }
+check('a CA certifies no other kind', badAlgorithm === 'UNSUPPORTED_ALGORITHM')
+
+// ─── A CA that was replaced ──────────────────────────────────────────────────
+
+for (const format of ['pqcert', 'x509']) {
+  const r = FX.rotation[format]
+  console.log(BOLD + `\na replaced CA, ${format}` + RESET)
+  const both = { root: r.acceptedRoots, crl: [r.newList, r.oldList] }
+  const present = (device, overrides = {}) => attempt(both, device, overrides)
+
+  const old = await pq.ca.authenticate(present(r.oldDevice))
+  check('with both roots, a device of the retired CA is recognized', old.valid === true && old.subject === 'door-1', JSON.stringify(old).slice(0, 300))
+  check('and one of the new CA', (await pq.ca.authenticate(present(r.newDevice))).valid === true)
+  await refused('a certificate revoked after its CA was retired', present(r.oldRevoked), 'CERT_REVOKED')
+  await refused('with only the new root, the old device is not', present(r.oldDevice, { rootCertificate: r.newRoot }), 'INVALID_CERT')
+  await refused('with several roots, a certificate of none of them', present(FX[format].good), 'INVALID_CERT')
+  await refused('the list of the other CA does not serve', present(r.oldDevice, { crl: r.newList }), 'INVALID_CRL')
+  await refused('an empty list of roots', present(r.oldDevice, { rootCertificate: [] }), 'INVALID_ARGUMENT')
+
+  const lists = { [r.newKeyId]: r.newList, [r.oldKeyId]: r.oldList }
+  route = url => lists[url.searchParams.get('keyId')]
+    ? { status: 200, body: { success: true, crl: lists[url.searchParams.get('keyId')] } }
+    : { status: 404, body: { success: false, error: 'No CA of this project matches' } }
+  let sdk = client()
+  requests = 0; asked.length = 0
+  const online = device => sdk.ca.authenticate(present(device, { crl: undefined }))
+  check('online, the SDK asks for the list of the CA that issued the certificate',
+    (await online(r.oldDevice)).valid === true && asked.at(-1) === `/ca/crl?keyId=${r.oldKeyId}`, asked.join(' '))
+  check('and for the other one, for a device of the new CA',
+    (await online(r.newDevice)).valid === true && asked.at(-1) === `/ca/crl?keyId=${r.newKeyId}`, asked.join(' '))
+  await online(r.oldDevice); await online(r.newDevice)
+  check('each list is kept on its own', requests === 2, `${requests} requests`)
+  check('getCrl({ keyId }) asks for that one', (await sdk.ca.getCrl({ keyId: r.oldKeyId })).caId === r.oldList.caId)
+
+  const gone = { status: 410, body: { success: false, error: 'This CA was declared compromised', code: 'ca_compromised' } }
+  const compromisedOld = url => url.searchParams.get('keyId') === r.oldKeyId ? gone : { status: 200, body: { success: true, crl: r.newList } }
+  // The list is already kept: the renewal brings the news, and the kept list must not be used any more.
+  route = compromisedOld
+  later(301)
+  await refused('a CA declared compromised: its devices are refused at the next renewal', present(r.oldDevice, { crl: undefined }), 'CA_COMPROMISED', sdk)
+  route = url => ({ status: 500, body: { success: false, error: 'boom' } })
+  requests = 0
+  await refused('and stay refused, with no further request', present(r.oldDevice, { crl: undefined }), 'CA_COMPROMISED', sdk)
+  check('(none was made)', requests === 0)
+  Date.now = realNow
+  route = compromisedOld
+  await refused('a verifier that starts afterwards is told the same', present(r.oldDevice, { crl: undefined }), 'CA_COMPROMISED', client())
+  check('the other CA is not affected', (await client().ca.authenticate(present(r.newDevice, { crl: undefined }))).valid === true)
+  route = null
+}
+
+console.log(BOLD + '\nroots of both formats' + RESET)
+const mixed = [FX.rotation.pqcert.newRoot, FX.rotation.x509.newRoot]
+for (const format of ['pqcert', 'x509']) {
+  const r = FX.rotation[format]
+  const who = await pq.ca.authenticate(attempt({ root: mixed, crl: r.newList }, r.newDevice))
+  check(`a ${format} certificate finds its root among them`, who.valid === true, JSON.stringify(who).slice(0, 200))
+}
 
 stub.close()
 console.log(`\n${passed} passed, ${failed} failed`)

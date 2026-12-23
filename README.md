@@ -228,31 +228,41 @@ Your CA issues each device a certificate. When the device connects, `ca.authenti
 import { PQAuth, createChallenge, signChallenge, generateKeyPair } from 'fipsign-sdk'
 
 // Once, when the device is set up. The private key stays on the device.
-const { publicKey, secretKey } = await generateKeyPair()
+const { publicKey, secretKey } = await generateKeyPair()   // generateKeyPair({ algorithm: 'ML-DSA-87' }) for an ML-DSA-87 CA
 const { certificate } = await fipsign.ca.issue({ subject: 'door-17', publicKey, expiresInSeconds: 365 * 24 * 3600 })
-const { rootCertificate } = await fipsign.ca.getRoot()   // keep it with your service
+const { acceptedRoots } = await fipsign.ca.getRoot()      // keep them with your service
 
 // Each time the device connects.
 const challenge = createChallenge()                       // service: send it to the device, accept it once
 const signature = signChallenge({ certificate, secretKey, challenge, audience: 'doors.example.com' })  // device
 
 const who = await fipsign.ca.authenticate({               // service
-  certificate, signature, challenge, audience: 'doors.example.com', rootCertificate,
+  certificate, signature, challenge, audience: 'doors.example.com', rootCertificate: acceptedRoots,
 })
 if (!who.valid) throw new Error(who.code)                 // INVALID_CERT, CERT_REVOKED, INVALID_SIGNATURE...
 console.log(who.subject, who.certId)                      // 'door-17'
 ```
 
+- **The roots** are what you trust: keep them in the configuration of your service instead of asking for them on each connection. `rootCertificate` takes one root or a list.
 - **`challenge`** is yours to keep: make a new one for each attempt, expire it after a short time and never accept it twice. Without that, a copied answer works again.
 - **`audience`** is the name of your service. It stops another service from passing on to you the answer a device gave to it.
-- **Revocation** is checked against the signed list of your CA. The SDK downloads it and keeps it for 5 minutes, so a revocation takes effect within that time. If the list cannot be obtained, or is older than `maxCrlAgeSeconds` (one hour by default), the answer is a refusal. Without a connection, pass the list you downloaded as `crl`.
-- `signChallenge()` and the certificate check work offline, with PQCert and X.509 certificates, and between the JavaScript and Python SDKs.
+- **Revocation** is checked against the signed list of the CA that issued the certificate. The SDK downloads it and keeps it for 5 minutes, so a revocation takes effect within that time. If the list cannot be obtained, or is older than `maxCrlAgeSeconds` (one hour by default), the answer is a refusal. Without a connection, pass the list you downloaded as `crl`.
+- `signChallenge()` and the certificate check work offline, with PQCert and X.509 certificates, ML-DSA-65 and ML-DSA-87, and between the JavaScript and Python SDKs.
 
 `ca.verifyCert()` and `ca.verifyX509Cert()` check the certificate only: they also say who it belongs to (`subject`, `certId`), but a certificate is public, so it does not prove who is sending it.
 
+## Replace your CA
+
+You replace a CA from the dashboard, and choose what becomes of the one before:
+
+- **Retired** (a normal change): its certificates stay valid and can still be revoked. Add the new root to your service and keep the old one while devices get new certificates: `rootCertificate: [newRoot, oldRoot]`.
+- **Compromised** (its private key may be in other hands): none of its certificates are accepted. `ca.authenticate()` answers `CA_COMPROMISED` for them, within 5 minutes. Remove that root from your service.
+
+The verifying side needs version 0.31.0 or later for this: earlier ones only look at the list of the CA that issues today.
+
 ## Check the revocation list of your CA
 
-`ca.getCrl()` returns the certificates your CA has revoked, and the list is signed by the CA (ML-DSA-65). `ca.verifyCrl()` checks that signature offline, so a list that was altered on the way, or that belongs to another CA, is not taken as good:
+`ca.getCrl()` returns the certificates your CA has revoked, and the list is signed by the CA. For a CA that was replaced, ask for its own list with `ca.getCrl({ keyId })` (the `keyId`s are in `ca.getRoot()`). `ca.verifyCrl()` checks that signature offline, so a list that was altered on the way, or that belongs to another CA, is not taken as good:
 
 ```typescript
 const list  = await fipsign.ca.getCrl()
