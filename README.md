@@ -275,6 +275,30 @@ if (!valid || !dataMatches) throw new Error('invalid or altered')
 - Objects with `toJSON()` (ORM records, decimal types) are now hashed as what it returns. A token signed over one with an older version may not match any more.
 - **Important:** in 0.21.0 and older, every `ArrayBuffer`, `Blob`, `File`, `Map` and `Set` had the same hash, and every `Date` too. A token signed over such a value does not prove what it was, and it no longer verifies with it. Sign that data again.
 
+## Webhooks
+
+FIPSign can tell your server what your own calls don't: an agent was refused, a mandate is running out of budget, a token or an API key was revoked, your balance is low. Add the address of your server in the [dashboard](https://app.fipsign.dev) and verify what arrives with the secret it shows:
+
+```ts
+import { verifyWebhook } from 'fipsign-sdk'
+
+app.post('/webhooks/fipsign', express.raw({ type: 'application/json' }), async (req, res) => {
+  let event
+  try {
+    event = await verifyWebhook(req.body, req.headers, process.env.FIPSIGN_WEBHOOK_SECRET)
+  } catch {
+    return res.sendStatus(400)          // not sent by FIPSign, altered, or too old
+  }
+  if (event.type === 'mandate.budget_low') await warnOwner(event.data.mandateId)
+  res.sendStatus(200)                   // any 2xx; anything else is retried
+})
+```
+
+- Pass `verifyWebhook()` the body **as received**, before any JSON parsing.
+- The same event can arrive more than once: use `event.id` to ignore repeats.
+- `token.revoked` names a token by `tokenHash`; `await tokenHash(token)` computes it for a token you hold. For `kind: 'subject'`, refuse every token of `data.sub` whose `_iatms` is not later than `data.revokedBeforeMs`.
+- The signature follows [Standard Webhooks](https://www.standardwebhooks.com), so its libraries verify it too.
+
 ## Why ML-DSA-65?
 
 JWT with RS256/ES256 and standard OAuth tokens rely on ECDSA or RSA — both breakable by Shor's algorithm on a sufficiently powerful quantum computer. ML-DSA-65 is based on lattice problems (Module-LWE / Module-SIS) with no known quantum speedup. Standardized by NIST in August 2024 as FIPS 204.

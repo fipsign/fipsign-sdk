@@ -510,7 +510,7 @@ async function run() {
   // ─── 12 Webhooks ────────────────────────────────────────────────────────────
   section('12 · webhooks — skipped (dashboard-only)')
   console.log('  ' + DIM + 'ℹ Webhook management is dashboard-only. Configure at app.fipsign.dev' + RESET)
-  console.log('  ' + DIM + '  Webhooks fire automatically on sign(), verify(), revoke() events.' + RESET)
+  console.log('  ' + DIM + '  Webhooks report revocations, key rotations, mandate and balance events.' + RESET)
 
   // ─── 13 Independent ML-DSA signature verification ───────────────────────────
   section('13 · Independent ML-DSA signature verification (44/65/87)')
@@ -564,7 +564,7 @@ async function run() {
   // ─── 15 Webhook delivery + HMAC signature verification ──────────────────────
   section('15 · Webhook delivery + HMAC — skipped (dashboard-only)')
   console.log('  ' + DIM + 'ℹ Webhooks are configured from the dashboard, not via SDK.' + RESET)
-  console.log('  ' + DIM + '  Verify HMAC with crypto.createHmac — no SDK method needed.' + RESET)
+  console.log('  ' + DIM + '  Verify them with verifyWebhook() (see test-webhooks.mjs).' + RESET)
 
   // ─── 16 Certificate Authority ───────────────────────────────────────────────
   section('16 · Certificate Authority')
