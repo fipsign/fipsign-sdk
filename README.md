@@ -158,6 +158,8 @@ const { keys } = await fipsign.mandate.publicKeys()
 const { valid, problems } = await verifyMandateReceipt(receipt, { pinFingerprint: fingerprint, keys })
 ```
 
+An emergency rotation (dashboard, for a leaked API key) is different from a routine one. A mandate it cut reads as `status: 'revoked'` with `keyRevoked: true`, and the key it stopped accepting has `revokedAt` set in `publicKeys()`.
+
 Read the log, one mandate or the whole project:
 
 ```typescript
