@@ -286,11 +286,29 @@ export interface VerifyCertResult {
 
 // ─── Mandate types ────────────────────────────────────────────────────────────
 
+/** `'expired'` is an active or suspended mandate whose time is over. A revoked one stays `'revoked'`. */
+export type MandateStatus = 'active' | 'suspended' | 'revoked' | 'expired'
+
 /**
- * `status` only tracks what was done to a mandate: it is never "expired". Whether a mandate
- * has expired is told by `expiresAt` and `expiresInSeconds` (0 once it has expired).
+ * A budget, a cost or a maximum. A mandate without `decimals` counts whole units: integers (`25`). A mandate with `decimals`
+ * takes and gives decimal strings (`"12.5"`), so that no amount is ever rounded.
  */
-export type MandateStatus = 'active' | 'suspended' | 'revoked'
+export type MandateAmount = number | string
+
+/** The rules of one action of the scope. */
+export interface MandateActionLimit {
+  /** The price of the action: every verify must declare exactly this cost, so the caller does not choose it. */
+  cost?:       MandateAmount
+  /** The most one call may cost. Not together with `cost`. */
+  maxPerCall?: MandateAmount
+  /** The most all the calls of this action may add up to. */
+  maxTotal?:   MandateAmount
+  /** How many times the action may be granted. Always a whole number. */
+  maxCalls?:   number
+}
+
+/** By action name: each one must be in the scope. */
+export type MandateLimits = Record<string, MandateActionLimit>
 
 export interface Mandate {
   id:               string
@@ -298,10 +316,19 @@ export interface Mandate {
   issuedBy:         string
   scopeOriginal:    string[]
   scopeCurrent:     string[]
-  budgetTotal:      number
-  budgetConsumed:   number
-  /** Always 0 when `budgetTotal` is 0 (unlimited): use `budgetConsumed` to see the usage. */
-  budgetRemaining:  number
+  /** Your label for what is counted ("USDC", "emails"), when the mandate was emitted with one. */
+  unit?:            string
+  /** Present when the amounts of this mandate are decimal strings, with up to this many places. */
+  decimals?:        number
+  /** null: no limit. 0: a budget of nothing. */
+  budgetTotal:      MandateAmount | null
+  budgetConsumed:   MandateAmount
+  /** null when `budgetTotal` is null: use `budgetConsumed` to see the usage. */
+  budgetRemaining:  MandateAmount | null
+  limits?:          MandateLimits
+  /** What each action has spent and how many times it was granted. */
+  consumedByAction: Record<string, MandateAmount>
+  callsByAction:    Record<string, number>
   status:           MandateStatus
   issuedAt:         number
   expiresAt:        number
@@ -321,8 +348,24 @@ export interface MandateEmitOptions {
   agentId:          string
   issuedBy:         string
   scope:            string[]
-  budgetTotal:      number
+  /**
+   * The most the mandate can spend, in your own unit: money, e-mails, records, anything countable. `null` for no limit; `0` is
+   * a budget of nothing (only calls that cost 0 pass).
+   */
+  budgetTotal:      MandateAmount | null
   expiresInSeconds: number
+  /** Your label for what is counted ("USDC", "emails"), up to 32 characters. FIPSign gives it no meaning. */
+  unit?:            string
+  /**
+   * 0 to 18 (2 for cents, 6 for USDC, 8 for BTC, 18 for ETH). With it, every amount of the mandate (budgetTotal, cost,
+   * maximums) is a decimal string such as "12.5". Without it, amounts are integers.
+   */
+  decimals?:        number
+  /**
+   * Rules per action.
+   * @example { pay: { maxPerCall: "100", maxTotal: "500" }, send_email: { cost: 1, maxCalls: 50 } }
+   */
+  limits?:          MandateLimits
   /**
    * Optional proof of possession. Base64 ML-DSA public key of the agent (any of the three
    * variants; generateAgentKeyPair() makes one). When set, every mandate.verify() must also carry an
@@ -343,7 +386,10 @@ export interface MandateEmitResult {
     agentId:     string
     issuedBy:    string
     scope:       string[]
-    budgetTotal: number
+    unit?:       string
+    decimals?:   number
+    budgetTotal: MandateAmount | null
+    limits?:     MandateLimits
     expiresAt:   number
     status:      MandateStatus
     token:       PQToken
@@ -371,6 +417,11 @@ export type MandateDenyReason =
   | 'mandate_suspended'
   | 'scope_not_authorized'
   | 'budget_exhausted'
+  | 'cost_mismatch'
+  | 'cost_over_limit'
+  | 'action_calls_exhausted'
+  | 'action_budget_exhausted'
+  | 'authorization_voided'
   | 'agent_signature_required'
   | 'agent_signature_invalid'
   | 'agent_signature_mismatch'
@@ -381,17 +432,18 @@ export type MandateDenyReason =
  *
  * - `'rejected'`        FIPSign looked at the call and refused it (`reason` says why: scope, budget, expired, revoked,
  *                       suspended, agent signature...) or the request was not well formed. Nothing was consumed.
- * - `'rate_limited'`    Your API key sent too many requests in the current minute. Nothing was consumed:
- *                       wait `retryAfter` seconds and try again.
+ * - `'rate_limited'`    Too many requests in the current minute, for your API key or for this mandate (`reason` says which).
+ *                       Nothing was consumed: wait `retryAfter` seconds and try again.
  * - `'quota_exhausted'` Your free tokens and your packs are used up. Nothing was consumed (the mandate budget is given
  *                       back) and waiting does not help: buy a pack from the dashboard.
- * - `'unavailable'`     FIPSign answered but could not check the call (for example, an invalid API key). Nothing was consumed.
+ * - `'unavailable'`     FIPSign answered but could not check the call (an invalid API key, or `code:
+ *                       'idempotency_in_progress'`: the first call with that key has not finished). Nothing was consumed by this one.
  * - `'outcome_unknown'` NO usable answer arrived: timeout, network failure, an answer that could not be read, or a server
  *                       error. FIPSign may have granted the call, used up its budget and charged its tokens without you
- *                       ever hearing about it. Do not act as if it was granted and do not send it again blindly: with
- *                       `agentSignature`, send the SAME call again while the signature is still valid (`granted` = it is
- *                       applied now, once; `agent_signature_replayed` = it was applied the first time); without one, compare
- *                       `budgetConsumed` of mandate.get(id) with the value you had before. See Mandate 02c in the guide.
+ *                       ever hearing about it. Do not act as if it was granted. If you sent an `idempotencyKey`, send the
+ *                       SAME call again with it: you get `granted` and nothing is spent twice (`replayed: true` if the first
+ *                       one had been applied). With `agentSignature`, sign the call again if the signature has expired.
+ *                       Without a key, compare `budgetConsumed` of mandate.get(id) with the value you had before.
  *
  * Decide on `failure`, not on the text of `reason`. A call that was not granted is always `result: 'denied'`, so code
  * that only checks `result !== 'granted'` keeps working: it never acts on a call that may not have been granted.
@@ -406,11 +458,34 @@ export interface MandateVerifyResult {
   /** Seconds to wait before trying again. Only present with `failure: 'rate_limited'`. */
   retryAfter?:          number
   actionMatched?:       string
-  budgetRemaining?:     number
+  /** The number of this authorization: what mandate.void() takes to give it back. Only when granted. */
+  authorizationSeq?:    number
+  /** true: this `idempotencyKey` had already been granted. The same authorization again; nothing was spent now. */
+  replayed?:            boolean
+  /** What is left of the total budget after this call. null: the mandate has no total limit. */
+  budgetRemaining?:     MandateAmount | null
+  /** What is left of this action's `maxTotal`, when it has one. */
+  actionBudgetRemaining?: MandateAmount
+  /** How many more times this action can be granted, when it has `maxCalls`. */
+  actionCallsRemaining?:  number
   expiresInSeconds?:    number
+  /** With `scope_not_authorized`. */
   authorizedScope?:     string[]
-  budgetConsumedUnits?: number
-  budgetTotalUnits?:    number
+  /** With `budget_exhausted`. */
+  budgetConsumedUnits?: MandateAmount
+  budgetTotalUnits?:    MandateAmount
+  /** With `cost_mismatch`: the price of the action. */
+  requiredCost?:        MandateAmount
+  /** With `cost_over_limit`. */
+  maxPerCall?:          MandateAmount
+  /** With `action_budget_exhausted`. */
+  actionConsumedUnits?: MandateAmount
+  actionMaxTotalUnits?: MandateAmount
+  /** With `action_calls_exhausted`. */
+  actionCalls?:         number
+  actionMaxCalls?:      number
+  /** FIPSign's error code, when the answer carries one: 'rate_limited', 'token_quota_exhausted', 'idempotency_key_reused'... */
+  code?:                string
   usage?: {
     freeRemaining:  number
     packRemaining:  number
@@ -425,6 +500,17 @@ export interface MandateVerifyOptions {
   /** Required when the mandate was emitted with `agentPublicKey`. Made by signAgentCall(); single use. */
   agentSignature?: PQToken
   /**
+   * What this call acts on (a claim number, a file id): 1 to 256 characters. Written in the audit event and searchable with
+   * mandate.queryEvents({ resource }). With `agentSignature`, pass the same `resource` to signAgentCall().
+   */
+  resource?: string
+  /**
+   * Your id for this operation (an invoice number, a job id): 1 to 128 characters. Sending the same call again with it returns
+   * the same authorization and spends nothing, so a call whose answer was lost can be repeated safely. Reusing it for another
+   * action, cost or resource is refused (`code: 'idempotency_key_reused'`).
+   */
+  idempotencyKey?: string
+  /**
    * `true` asks FIPSign for its signature over the event this call produced (`receipt` in the answer), granted or denied.
    * Signing takes a little time, so it is off by default: ask for it on the calls you may have to prove later.
    */
@@ -437,6 +523,8 @@ export interface MandatePatchResult {
   id:         string
   status:     MandateStatus
   scope?:     string[]
+  budgetTotal?: MandateAmount | null
+  limits?:      MandateLimits
   updatedAt?: number
   /** Only present when suspend() is called on an already-suspended mandate. */
   message?:   string
@@ -448,7 +536,69 @@ export interface MandateGetResult {
   mandate: Mandate
 }
 
+/**
+ * What narrow() can lower. A list of actions narrows the scope; the object form also lowers the budget and the maximums, or adds
+ * a maximum where there was none. A fixed `cost` cannot be changed.
+ */
+export interface MandateNarrowChanges {
+  scope?:       string[]
+  budgetTotal?: MandateAmount
+  limits?:      Record<string, Pick<MandateActionLimit, 'maxPerCall' | 'maxTotal' | 'maxCalls'>>
+}
+
+/** Which authorization to give back: the `authorizationSeq` of the verify, or its `idempotencyKey`. */
+export type MandateAuthorizationRef =
+  | { authorizationSeq: number; idempotencyKey?: never }
+  | { idempotencyKey: string; authorizationSeq?: never }
+
+export interface MandateVoidResult {
+  mandateId:        string
+  authorizationSeq: number
+  action:           string
+  cost:             MandateAmount
+  /** true: it had already been given back. Nothing more was returned now. */
+  alreadyVoided?:   boolean
+  budgetRemaining:  MandateAmount | null
+  actionBudgetRemaining?: MandateAmount
+  actionCallsRemaining?:  number
+  /** FIPSign's signature over the event "verify_voided". */
+  receipt?:         MandateReceipt
+}
+
+/** Whose mandates revokeAll() ends: one of the two. */
+export type MandateRevokeAllTarget =
+  | { agentId: string; issuedBy?: never }
+  | { issuedBy: string; agentId?: never }
+
+export interface MandateRevokeAllOptions {
+  /** Why: written in the log of each mandate and in your account's activity. Up to 256 characters. */
+  reason?:        string
+  correlationId?: string
+}
+
+/** FIPSign's signature over a revokeAll(): what was ended, and until when. Check it with verifyMandateRevocation(). */
+export interface MandateRevocationReceipt {
+  /** The text that was signed: canonical JSON of { v, kind, projectId, by, value, at, revokedBeforeMs }. */
+  signed:         string
+  signature:      string
+  algorithm:      MlDsaVariant
+  keyFingerprint: string
+}
+
+export interface MandateRevokeAllResult {
+  message:   string
+  agentId?:  string
+  issuedBy?: string
+  /** Unix seconds: everything emitted until then is revoked. */
+  revokedAt: number
+  note:      string
+  receipt?:  MandateRevocationReceipt
+}
+
 export interface MandateListOptions {
+  /** Only the mandates of this agent, or of this issuer (both: only those that match both). */
+  agentId?:  string
+  issuedBy?: string
   /** Page size. The server validates it (it sets the default and the maximum). */
   limit?:  number
   /** The `nextCursor` of the previous page, exactly as received. Omit it for the first page. */
@@ -471,12 +621,15 @@ export type MandateEventType =
   | 'verify_granted'
   | 'verify_denied'
   | 'verify_released'
+  | 'verify_replayed'
+  | 'verify_voided'
   | 'narrowed'
   | 'suspended'
   | 'resumed'
   | 'revoked'
   | 'chain_started'
   | 'checkpoint'
+  | 'denials_omitted'
   | 'log_limit_reached'
 
 /**
@@ -570,6 +723,8 @@ export interface MandateEventsQuery {
   /** The id of an API key: the first 16 characters of its hash, as the dashboard lists it. */
   keyId?:         string
   correlationId?: string
+  /** The `resource` a verify named. */
+  resource?:      string
   /** The trace id of the W3C "traceparent" header of the call (32 lowercase hex characters). */
   traceId?:       string
   from?:          number
@@ -648,6 +803,23 @@ export interface MandateKeyOptions {
    * these keys, or with the ones FIPSign lists, and say `keyTrust: 'fipsign'`.)
    */
   keys?:           Array<string | { publicKey: string }>
+}
+
+export interface MandateRevocationCheckOptions extends MandateKeyOptions {
+  /** Fail unless the revocation is of this project / of this agent or issuer. */
+  expect?: { projectId?: string; agentId?: string; issuedBy?: string }
+}
+
+export interface MandateRevocationCheck {
+  valid:      boolean
+  problems:   string[]
+  keyTrust:   MandateKeyTrust
+  projectId?: string
+  /** What was revoked: every mandate whose `by` field was `value`, emitted until `revokedAt`. */
+  by?:              'agentId' | 'issuedBy'
+  value?:           string
+  revokedAt?:       number
+  revokedBeforeMs?: number
 }
 
 export interface MandateReceiptCheckOptions extends MandateKeyOptions {
@@ -794,7 +966,7 @@ function classifyMandateVerifyFailure(
   retryAfter: number | undefined
 ): { failure: MandateVerifyFailure; retryAfter?: number } {
   if (status === 429) return classifyVerifyFailure(status, data, retryAfter)
-  if (data?.result === 'denied' || status === 400) return { failure: 'rejected' }
+  if (data?.result === 'denied' || status === 400 || data?.code === 'idempotency_key_reused') return { failure: 'rejected' }
   if (status >= 400 && status < 500) return { failure: 'unavailable' }
   return { failure: 'outcome_unknown' }
 }
@@ -807,7 +979,7 @@ function changeFields(options: MandateChangeOptions | undefined): { correlationI
 // The query string of mandate.queryEvents(): only the filters that were given.
 function eventsQueryString(query: MandateEventsQuery | undefined): string {
   const params = new URLSearchParams()
-  const names = ['mandateId', 'type', 'action', 'keyId', 'correlationId', 'traceId', 'from', 'to', 'limit', 'cursor'] as const
+  const names = ['mandateId', 'type', 'action', 'keyId', 'correlationId', 'resource', 'traceId', 'from', 'to', 'limit', 'cursor'] as const
   for (const name of names) {
     const value = query?.[name]
     if (value !== undefined) params.set(name, String(value))
@@ -1288,8 +1460,13 @@ export interface SignAgentCallOptions {
   mandate:           string | PQToken
   /** The action being requested: exactly what will be passed to mandate.verify(). */
   action:            string
-  /** The cost being requested: exactly what will be passed to mandate.verify(). */
-  cost:              number
+  /**
+   * The cost being requested: exactly what will be passed to mandate.verify(), written the same way (for a mandate with
+   * decimals, "12.50" and "12.5" are not the same signed text).
+   */
+  cost:              MandateAmount
+  /** The `resource` that will be passed to mandate.verify(), when the call names one. */
+  resource?:         string
   /** The agent's base64 private key, as returned by generateAgentKeyPair(). It is never sent anywhere. */
   secretKey:         string
   /**
@@ -1307,8 +1484,9 @@ export interface SignAgentCallOptions {
  * Use it on the agent's side; no API key is needed and the private key never leaves the agent.
  * The result goes to the service that calls `pqauth.mandate.verify(token, action, cost, { agentSignature })`.
  *
- * The signature covers this exact mandate, action and cost, lives a few seconds and can be used
- * ONCE (the server remembers it): make a new one for every call.
+ * The signature covers this exact mandate, action, cost and resource, lives a few seconds and can be used
+ * ONCE (the server remembers it): make a new one for every call. The one exception is repeating a call with its
+ * `idempotencyKey`, which takes the same signature while it has not expired.
  *
  * The ML-DSA variant (44, 65 or 87) is detected from the secretKey: you do not have to say it.
  *
@@ -1336,8 +1514,15 @@ export async function signAgentCall(options: SignAgentCallOptions): Promise<PQTo
   if (typeof options.action !== 'string' || options.action.trim() === '') {
     throw new PQAuthError('"action" must be a non-empty string', 'INVALID_ARGUMENT')
   }
-  if (!Number.isInteger(options.cost) || options.cost < 0) {
-    throw new PQAuthError('"cost" must be a non-negative integer', 'INVALID_ARGUMENT')
+  const { cost, resource } = options
+  const costFits = typeof cost === 'number'
+    ? Number.isSafeInteger(cost) && cost >= 0
+    : typeof cost === 'string' && /^(0|[1-9]\d*)(\.\d+)?$/.test(cost)
+  if (!costFits) {
+    throw new PQAuthError('"cost" must be a non-negative integer, or a decimal string such as "12.5" for a mandate with decimals', 'INVALID_ARGUMENT')
+  }
+  if (resource !== undefined && (typeof resource !== 'string' || resource.trim() === '')) {
+    throw new PQAuthError('"resource" must be a non-empty string', 'INVALID_ARGUMENT')
   }
   if (!Number.isInteger(lifetime) || lifetime < 1) {
     throw new PQAuthError('"expiresInSeconds" must be a positive integer', 'INVALID_ARGUMENT')
@@ -1351,7 +1536,9 @@ export async function signAgentCall(options: SignAgentCallOptions): Promise<PQTo
   const payload = encodePayloadJson(JSON.stringify({
     sub:    mandateId.trim(),
     action: options.action.trim(),
-    cost:   options.cost,
+    cost,
+    // FIPSign compares it with the resource of the call, without the spaces around it.
+    ...(resource !== undefined ? { resource: resource.trim() } : {}),
     iat:    now,
     exp:    now + lifetime,
   }))
@@ -1686,6 +1873,42 @@ async function runReceiptCheck(
   }
 }
 
+async function runRevocationCheck(
+  receipt: unknown, options: MandateRevocationCheckOptions, candidates: unknown[], fallback: 'strict' | 'fipsign'
+): Promise<MandateRevocationCheck> {
+  let keyTrust: MandateKeyTrust = 'pinned'
+  try {
+    options = options ?? {}
+    const trust = await resolveMandateTrust(options, candidates, fallback)
+    keyTrust = trust.keyTrust
+    if (trust.trusted.size === 0) {
+      return { valid: false, keyTrust, problems: trust.problems.length > 0 ? trust.problems : ['there is no key to check the receipt with'] }
+    }
+    const raw = isJsonObject(receipt) && isJsonObject(receipt.receipt) ? receipt.receipt : receipt
+    if (!isJsonObject(raw)) {
+      return { valid: false, keyTrust, problems: ['this is not the receipt of a revocation: it needs signed, signature, algorithm and keyFingerprint'] }
+    }
+    const problems = [...trust.problems]
+    const sealErr  = checkMandateSeal(raw, trust.trusted)
+    if (sealErr) problems.push(sealErr)
+    const parsed = parseMandateStatement(raw.signed, 'mandate.revocation')
+    if ('error' in parsed) return { valid: false, keyTrust, problems: [...problems, parsed.error] }
+
+    const { projectId, by, value, at, revokedBeforeMs } = parsed.statement
+    if ((by !== 'agentId' && by !== 'issuedBy') || typeof value !== 'string' || typeof projectId !== 'string' ||
+        typeof at !== 'number' || typeof revokedBeforeMs !== 'number') {
+      return { valid: false, keyTrust, problems: [...problems, 'the signed statement is not a revocation'] }
+    }
+    const expect = options.expect ?? {}
+    if (expect.projectId !== undefined && projectId !== expect.projectId) problems.push(`the revocation is of project ${projectId}, not ${expect.projectId}`)
+    if (expect.agentId  !== undefined && !(by === 'agentId'  && value === expect.agentId))  problems.push(`the revocation is not of agent ${expect.agentId}`)
+    if (expect.issuedBy !== undefined && !(by === 'issuedBy' && value === expect.issuedBy)) problems.push(`the revocation is not of issuer ${expect.issuedBy}`)
+    return { valid: problems.length === 0, problems, keyTrust, projectId, by, value, revokedAt: at, revokedBeforeMs }
+  } catch (err) {
+    return { valid: false, keyTrust, problems: [`the receipt could not be checked: ${err instanceof Error ? err.message : 'unknown error'}`] }
+  }
+}
+
 async function runExportCheck(
   pages: unknown, options: MandateKeyOptions, fallback: 'strict' | 'fipsign'
 ): Promise<MandateExportCheck> {
@@ -1728,6 +1951,18 @@ async function runExportCheck(
  */
 export function verifyMandateReceipt(receipt: unknown, options: MandateReceiptCheckOptions = {}): Promise<MandateReceiptCheck> {
   return runReceiptCheck(receipt, options, [], 'strict')
+}
+
+/**
+ * Check the receipt of a mandate.revokeAll() on your own machine: FIPSign's signature over what was revoked and until when.
+ * Never throws and sends nothing anywhere. The keys are given as for verifyMandateReceipt().
+ *
+ * @example
+ * const check = await verifyMandateRevocation(receipt, { publicKey: SAVED_PUBLIC_KEY, expect: { agentId: 'payer' } })
+ * if (!check.valid) console.error(check.problems)
+ */
+export function verifyMandateRevocation(receipt: unknown, options: MandateRevocationCheckOptions = {}): Promise<MandateRevocationCheck> {
+  return runRevocationCheck(receipt, options, [], 'strict')
 }
 
 /**
@@ -2444,8 +2679,16 @@ getCrl: async (): Promise<CaGetCrlResult> => {
      * Emit a new mandate. Billed at the platform price of POST /mandate (see the pricing table
      * in the guide).
      *
-     * `budgetTotal: 0` means unlimited budget — the rejection check is
-     * skipped, but budgetConsumed still accumulates (budgetRemaining stays 0).
+     * `budgetTotal: null` means no limit (budgetConsumed still accumulates); `0` is a budget of nothing. The budget is in
+     * your own unit (money, e-mails, records). For amounts with decimals (crypto, cents) pass `decimals` and give every amount
+     * as a string; `limits` adds rules per action (fixed cost, most per call, most in total, number of calls).
+     *
+     * @example — a payments agent in USDC
+     * const { mandate } = await pqauth.mandate.emit({
+     *   agentId: 'payer', issuedBy: 'finance@acme.com', scope: ['pay'], expiresInSeconds: 3600,
+     *   unit: 'USDC', decimals: 6, budgetTotal: '500', limits: { pay: { maxPerCall: '100', maxCalls: 20 } },
+     * })
+     * await pqauth.mandate.verify(mandate.token, 'pay', '12.5', { resource: 'invoice-4821', idempotencyKey: 'invoice-4821' })
      *
      * Pass `agentPublicKey` to require proof of possession: the mandate token stops being a
      * pure bearer credential, and every verify() must carry an `agentSignature` made with the
@@ -2484,11 +2727,13 @@ getCrl: async (): Promise<CaGetCrlResult> => {
      * 'unavailable': nothing was consumed, repeating the call is safe) from
      * 'outcome_unknown' (timeout, network, server error: the call MAY have been granted and
      * charged; see MandateVerifyFailure for what to do). Decide on `failure`, not on `reason`.
-     * The SDK never repeats a call by itself: FIPSign does not recognise a repeated request.
+     * The SDK never repeats a call by itself. To make repeating it safe, pass `options.idempotencyKey`: the same call with
+     * the same key returns the same authorization (`replayed: true`) and spends nothing. If the action authorized did not
+     * happen, mandate.void() gives it back.
      *
      * If the mandate was emitted with `agentPublicKey`, pass the agent's signature (made with
-     * signAgentCall) in `options.agentSignature`. It covers this exact mandate, action and
-     * cost, expires within seconds and can be used once: make a new one for every call.
+     * signAgentCall) in `options.agentSignature`. It covers this exact mandate, action, cost
+     * and resource, expires within seconds and can be used once: make a new one for every call.
      *
      * Unlike pqauth.verify(), there is no local/offline mode here: budget
      * and scope are live mutable state that can only be checked against
@@ -2498,7 +2743,25 @@ getCrl: async (): Promise<CaGetCrlResult> => {
      * const check = await pqauth.mandate.verify(token, 'send_email', 1)
      * if (check.result !== 'granted') return reject(check.reason)
      */
-    verify: async (token: PQToken, action: string, cost: number, options?: MandateVerifyOptions): Promise<MandateVerifyResult> => {
+    verify: async (token: PQToken, action: string, cost: MandateAmount, options?: MandateVerifyOptions): Promise<MandateVerifyResult> => {
+      // Built before anything is sent: a value that cannot be written as JSON (a BigInt amount) means no call was made, which
+      // is a refusal and never an unknown outcome.
+      let body: string
+      try {
+        body = JSON.stringify({
+          token, action, cost,
+          ...(options?.resource !== undefined ? { resource: options.resource } : {}),
+          ...(options?.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
+          ...(options?.agentSignature ? { agentSignature: options.agentSignature } : {}),
+          ...(options?.receipt === true ? { receipt: true } : {}),
+          ...(options?.correlationId !== undefined ? { correlationId: options.correlationId } : {}),
+        })
+      } catch {
+        return {
+          result: 'denied', failure: 'rejected',
+          reason: 'The call could not be written as JSON: an amount is a number, or a decimal string such as "12.5"',
+        }
+      }
       const controller = new AbortController()
       const timer      = setTimeout(() => controller.abort(), this.timeout)
       // Set as soon as FIPSign's answer starts to arrive: the status alone tells whether the call could have been
@@ -2510,12 +2773,7 @@ getCrl: async (): Promise<CaGetCrlResult> => {
           method:  'POST',
           signal:  controller.signal,
           headers: { 'Content-Type': 'application/json', 'X-API-Key': this.apiKey },
-          body:    JSON.stringify({
-            token, action, cost,
-            ...(options?.agentSignature ? { agentSignature: options.agentSignature } : {}),
-            ...(options?.receipt === true ? { receipt: true } : {}),
-            ...(options?.correlationId !== undefined ? { correlationId: options.correlationId } : {}),
-          }),
+          body,
         })
         status     = res.status
         retryAfter = parseRetryAfter(res.headers?.get?.('Retry-After'))
@@ -2536,6 +2794,7 @@ getCrl: async (): Promise<CaGetCrlResult> => {
         return {
           result: 'denied',
           reason: data?.error ?? `Request failed with status ${res.status}`,
+          ...(typeof data?.code === 'string' ? { code: data.code } : {}),
           ...classifyMandateVerifyFailure(res.status, data, retryAfter),
         }
       } catch (err) {
@@ -2558,14 +2817,56 @@ getCrl: async (): Promise<CaGetCrlResult> => {
     },
 
     /**
-     * Permanently shrink a mandate's scope to a subset of its current
-     * scope. Monotonic — cannot be reversed, and cannot re-widen toward
-     * the original scope. To restore scope, emit a new mandate.
+     * Permanently shrink a mandate: fewer actions, a lower budget, lower maximums or a maximum where there was none. Never
+     * the other way round; to widen it, emit a new mandate.
+     *
+     * @example
+     * await pqauth.mandate.narrow(id, ['read'])                                    // only the scope
+     * await pqauth.mandate.narrow(id, { budgetTotal: 100, limits: { pay: { maxPerCall: 10 } } })
      */
-    narrow: (mandateId: string, scope: string[], options?: MandateChangeOptions): Promise<MandatePatchResult> =>
-      this.request<MandatePatchResult>(`/mandate/${encodeURIComponent(mandateId)}`, {
+    narrow: (mandateId: string, changes: string[] | MandateNarrowChanges, options?: MandateChangeOptions): Promise<MandatePatchResult> => {
+      const { scope, budgetTotal, limits } = Array.isArray(changes) ? { scope: changes } as MandateNarrowChanges : changes
+      return this.request<MandatePatchResult>(`/mandate/${encodeURIComponent(mandateId)}`, {
         method: 'PATCH',
-        body:   JSON.stringify({ action: 'narrow', scope, ...changeFields(options) }),
+        body:   JSON.stringify({ action: 'narrow', scope, budgetTotal, limits, ...changeFields(options) }),
+      })
+    },
+
+    /**
+     * The action a verify authorized did not happen (the payment was rejected, the job failed): give back the budget it took
+     * and the call it counted. Once: asking again answers `alreadyVoided: true` and returns nothing more. Needs a full-access
+     * API key, never the agent's. Free; the platform tokens of the verify stay charged.
+     *
+     * Throws a PQAuthError if there is no such authorization (`serverCode: 'authorization_not_found'`).
+     *
+     * @example
+     * const check = await pqauth.mandate.verify(token, 'pay', 30, { idempotencyKey: 'invoice-4821' })
+     * // ...the payment fails...
+     * await pqauth.mandate.void(mandate.id, { idempotencyKey: 'invoice-4821' })   // or { authorizationSeq: check.authorizationSeq }
+     */
+    void: (mandateId: string, authorization: MandateAuthorizationRef, options?: MandateChangeOptions): Promise<MandateVoidResult> =>
+      this.request<MandateVoidResult>('/mandate/void', {
+        method: 'POST',
+        body:   JSON.stringify({
+          mandateId,
+          authorizationSeq: authorization.authorizationSeq,
+          idempotencyKey:   authorization.idempotencyKey,
+          ...changeFields(options),
+        }),
+      }),
+
+    /**
+     * Revoke every mandate of an agent, or emitted by one issuer, up to now: for an agent that was compromised, or a person
+     * who left. It holds from the moment it answers, however many mandates there are; the ones emitted afterwards are not
+     * affected. Needs a full-access API key. Free.
+     *
+     * @example
+     * const { receipt } = await pqauth.mandate.revokeAll({ agentId: 'payer' }, { reason: 'key leaked' })
+     */
+    revokeAll: (target: MandateRevokeAllTarget, options?: MandateRevokeAllOptions): Promise<MandateRevokeAllResult> =>
+      this.request<MandateRevokeAllResult>('/mandate/revoke-all', {
+        method: 'POST',
+        body:   JSON.stringify({ agentId: target.agentId, issuedBy: target.issuedBy, reason: options?.reason, ...changeFields(options) }),
       }),
 
     /** Temporarily pause a mandate. verify() will deny while suspended. */
@@ -2601,6 +2902,8 @@ getCrl: async (): Promise<CaGetCrlResult> => {
      */
     list: (options?: MandateListOptions): Promise<MandateListResult> => {
       const params = new URLSearchParams()
+      if (options?.agentId  !== undefined) params.set('agentId',  options.agentId)
+      if (options?.issuedBy !== undefined) params.set('issuedBy', options.issuedBy)
       if (options?.limit  !== undefined) params.set('limit',  String(options.limit))
       if (options?.cursor !== undefined) params.set('cursor', options.cursor)
       const query = params.toString()
@@ -2613,9 +2916,10 @@ getCrl: async (): Promise<CaGetCrlResult> => {
      *
      * @example
      * for await (const m of pqauth.mandate.listAll()) console.log(m.id, m.status)
+     * for await (const m of pqauth.mandate.listAll({ agentId: 'payer' })) console.log(m.id)
      */
-    listAll: (options?: { limit?: number }): AsyncGenerator<Mandate, void, undefined> =>
-      this.iterateMandates(options?.limit),
+    listAll: (options?: Omit<MandateListOptions, 'cursor'>): AsyncGenerator<Mandate, void, undefined> =>
+      this.iterateMandates(options),
 
     // ── audit: events, export, receipts ────────────────────────────────────────
     // Everything FIPSign records about a mandate (who emitted it, every call it granted or denied, every change) is kept as a
@@ -2652,9 +2956,9 @@ getCrl: async (): Promise<CaGetCrlResult> => {
 
     /**
      * Search the events of ALL the mandates of the project, newest first: by mandate, type, action, API key, `correlationId`,
-     * the trace id of a W3C `traceparent` header, and period. Free — no token cost.
+     * `resource`, the trace id of a W3C `traceparent` header, and period. Free — no token cost.
      *
-     * Without `mandateId`, `correlationId` or `traceId` the period is the last 7 days unless you give `from`, and it may span at
+     * Without `mandateId`, `resource`, `correlationId` or `traceId` the period is the last 7 days unless you give `from`, and it may span at
      * most 90 days. Page with `cursor` (the `nextCursor` of the previous page, as received) or use queryEventsAll().
      *
      * @example — everything that happened under one of your own ids
@@ -2731,6 +3035,16 @@ getCrl: async (): Promise<CaGetCrlResult> => {
     },
 
     /**
+     * Check the receipt of a revokeAll() on your own machine. Same as verifyMandateRevocation(), with the difference of
+     * verifyReceipt(): when you give neither `publicKey` nor `pinFingerprint`, it checks with the keys FIPSign lists.
+     */
+    verifyRevocation: async (receipt: unknown, options: MandateRevocationCheckOptions = {}): Promise<MandateRevocationCheck> => {
+      const onlyPublicKey = toList<unknown>(options.publicKey).length > 0 && toList<unknown>(options.pinFingerprint).length === 0
+      const listed = options.keys === undefined && !onlyPublicKey ? (await this.mandate.publicKeys()).keys : []
+      return runRevocationCheck(receipt, options, listed, 'fipsign')
+    },
+
+    /**
      * Check the pages of an export (see exportAll()) on your own machine. Same as verifyMandateExport(), with one difference:
      * when you give neither `publicKey` nor `pinFingerprint`, it checks with the keys the export itself carries and says
      * `keyTrust: 'fipsign'` (see verifyReceipt()). Makes no request.
@@ -2777,11 +3091,11 @@ getCrl: async (): Promise<CaGetCrlResult> => {
 
   // Follows nextCursor until it is null. A page can be short or empty while more pages exist, so the
   // loop is driven by the cursor, never by the page size.
-  private async *iterateMandates(limit?: number): AsyncGenerator<Mandate, void, undefined> {
+  private async *iterateMandates(options?: Omit<MandateListOptions, 'cursor'>): AsyncGenerator<Mandate, void, undefined> {
     let cursor: string | undefined
     for (;;) {
       const page = await this.mandate.list({
-        ...(limit  !== undefined ? { limit }  : {}),
+        ...(options ?? {}),
         ...(cursor !== undefined ? { cursor } : {}),
       })
       for (const m of page.mandates) yield m
