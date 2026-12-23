@@ -146,12 +146,38 @@ export interface UsageResult {
   note:       string
 }
 
-export type WebhookEvent =
-  | 'token.signed'
-  | 'token.rejected'
+export type WebhookEventType =
   | 'token.revoked'
-  | 'limit.warning'
-  | 'limit.reached'
+  | 'keys.rotated'
+  | 'api_key.created'
+  | 'api_key.revoked'
+  | 'mandate.denied'
+  | 'mandate.budget_low'
+  | 'mandate.budget_exhausted'
+  | 'mandate.narrowed'
+  | 'mandate.suspended'
+  | 'mandate.resumed'
+  | 'mandate.revoked'
+  | 'mandate.revoked_all'
+  | 'balance.low'
+  | 'balance.exhausted'
+  | 'webhook.test'          // only sent by the test button of the dashboard
+
+/** What FIPSign sends to a webhook address: verifyWebhook() returns it. */
+export interface WebhookEvent {
+  /** One per event, the same on every retry and resend: keep it to ignore repeats. */
+  id:        string
+  type:      WebhookEventType
+  /** When it happened, ISO 8601. */
+  timestamp: string
+  /** Depends on `type`: see the webhooks section of the developer guide. */
+  data:      Record<string, any>
+}
+
+export interface VerifyWebhookOptions {
+  /** How far from now, either way, the signed time of the request may be. Default 300. */
+  toleranceSeconds?: number
+}
 
 export interface HealthResult {
   status:           string
@@ -1025,6 +1051,95 @@ function toHex(bytes: Uint8Array): string {
 async function sha256Hex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
   return toHex(new Uint8Array(digest))
+}
+
+// ─── Webhooks ────────────────────────────────────────────────────────────────
+// Deliveries are signed as the Standard Webhooks specification says (https://www.standardwebhooks.com): HMAC-SHA256
+// over "<webhook-id>.<webhook-timestamp>.<body>", with the bytes of the secret after "whsec_".
+
+type WebhookHeaders = { get(name: string): string | null } | Record<string, string | string[] | undefined>
+
+function webhookHeader(headers: WebhookHeaders, name: string): string {
+  if (typeof headers?.get === 'function') return (headers as { get(name: string): string | null }).get(name) ?? ''
+  const value = Object.entries(headers ?? {}).find(([key]) => key.toLowerCase() === name)?.[1]
+  return Array.isArray(value) ? value.join(' ') : typeof value === 'string' ? value : ''
+}
+
+/**
+ * Checks that a request to your webhook address was sent by FIPSign, and returns the event it carries. Throws a
+ * PQAuthError with code `'INVALID_WEBHOOK'` when it was not: answer it with 400 and do nothing with it.
+ *
+ * `body` is the request body exactly as received (string or bytes), before any JSON parsing. `secret` is the
+ * `whsec_…` value shown when the address was added.
+ *
+ * ```ts
+ * app.post('/webhooks/fipsign', express.raw({ type: 'application/json' }), async (req, res) => {
+ *   let event
+ *   try { event = await verifyWebhook(req.body, req.headers, process.env.FIPSIGN_WEBHOOK_SECRET!) }
+ *   catch { return res.sendStatus(400) }
+ *   // ...handle event.type; use event.id to ignore a repeat
+ *   res.sendStatus(200)
+ * })
+ * ```
+ */
+export async function verifyWebhook(
+  body:    string | Uint8Array,
+  headers: WebhookHeaders,
+  secret:  string,
+  options: VerifyWebhookOptions = {}
+): Promise<WebhookEvent> {
+  const refused = (why: string) => new PQAuthError(`Webhook refused — ${why}`, 'INVALID_WEBHOOK')
+
+  if (typeof secret !== 'string' || !secret.startsWith('whsec_')) {
+    throw new PQAuthError('The webhook secret is the "whsec_…" value shown when the address was added', 'INVALID_ARGUMENT')
+  }
+  if (typeof body !== 'string' && !(body instanceof Uint8Array)) {
+    throw new PQAuthError('Pass the raw request body (string or bytes), not a parsed object', 'INVALID_ARGUMENT')
+  }
+
+  const id         = webhookHeader(headers, 'webhook-id')
+  const timestamp  = webhookHeader(headers, 'webhook-timestamp')
+  const signatures = webhookHeader(headers, 'webhook-signature')
+  if (!id || !timestamp || !signatures) throw refused('the webhook-id, webhook-timestamp or webhook-signature header is missing')
+
+  const tolerance = options.toleranceSeconds ?? 300
+  if (!/^\d+$/.test(timestamp) || Math.abs(Date.now() / 1000 - Number(timestamp)) > tolerance) {
+    throw refused('its timestamp is too far from the time of this machine')
+  }
+
+  const bytes   = typeof body === 'string' ? new TextEncoder().encode(body) : body
+  const prefix  = new TextEncoder().encode(`${id}.${timestamp}.`)
+  const content = new Uint8Array(prefix.length + bytes.length)
+  content.set(prefix)
+  content.set(bytes, prefix.length)
+
+  const key = await crypto.subtle.importKey(
+    'raw', fromBase64(secret.slice('whsec_'.length)) as BufferSource, { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']
+  )
+  // Several signatures while a secret is being rotated: one has to match. crypto.subtle compares in constant time.
+  for (const part of signatures.split(' ')) {
+    const [version, value] = part.split(',')
+    if (version !== 'v1' || !value) continue
+    let signature: Uint8Array
+    try { signature = fromBase64(value) } catch { continue }
+    if (await crypto.subtle.verify('HMAC', key, signature as BufferSource, content)) {
+      return JSON.parse(new TextDecoder().decode(bytes)) as WebhookEvent
+    }
+  }
+  throw refused('no signature matches this secret')
+}
+
+/**
+ * The `tokenHash` of a token, as the `token.revoked` webhook names it. A server that verifies tokens on its own keeps
+ * the hashes it is told about and refuses a token whose hash is among them.
+ */
+export async function tokenHash(token: PQToken | string): Promise<string> {
+  const parts     = typeof token === 'string' ? token.split('.') : []
+  const signature = typeof token === 'string' ? (parts.length === 3 ? parts[2] : '') : token?.signature
+  if (typeof signature !== 'string' || !signature) {
+    throw new PQAuthError('Pass the token object that sign() returned, or the JWT string', 'INVALID_TOKEN')
+  }
+  return sha256Hex(signature)
 }
 
 // ─── zes: what is hashed, and how ────────────────────────────────────────────
