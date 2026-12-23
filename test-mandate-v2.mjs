@@ -82,6 +82,10 @@ await pq.mandate.list({ agentId: 'a b', issuedBy: 'x', limit: 2 })
 same('list filters', last().url, '/mandate?agentId=a+b&issuedBy=x&limit=2')
 for await (const _ of pq.mandate.listAll({ agentId: 'bot' })) { /* none */ }
 same('listAll filters', last().url, '/mandate?agentId=bot')
+await pq.mandate.list({ status: 'suspended', agentId: 'bot' })
+same('list by status', last().url, '/mandate?agentId=bot&status=suspended')
+for await (const _ of pq.mandate.listAll({ status: 'active' })) { /* none */ }
+same('listAll by status', last().url, '/mandate?status=active')
 reply = () => [200, { success: true, events: [], count: 0, nextCursor: null }]
 await pq.mandate.queryEvents({ resource: 'file 1' })
 same('queryEvents by resource', last().url, '/mandate/events?resource=file+1')
