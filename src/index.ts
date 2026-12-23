@@ -59,6 +59,14 @@ export interface SignResult {
   }
 }
 
+/** What signJwt() returns. The same as sign(), with the token written as a JWT. */
+export interface JwtSignResult {
+  /** "header.claims.signature". Send it as `Authorization: Bearer <token>`. */
+  token: string
+  meta:  SignResult['meta'] & { format: 'jwt'; issuer: string }
+  usage: SignResult['usage']
+}
+
 /**
  * Why verify() answered `valid: false`.
  *
@@ -802,6 +810,17 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary)
 }
 
+function toBase64Url(bytes: Uint8Array): string {
+  return toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+// Strict, one written form per value, like the server. Null for anything else.
+function fromBase64Url(text: string): Uint8Array | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(text) || text.length % 4 === 1) return null
+  const bytes = fromBase64(text.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - text.length % 4) % 4))
+  return toBase64Url(bytes) === text ? bytes : null
+}
+
 function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
 }
@@ -888,12 +907,81 @@ function getMlDsa(algorithm: string) {
   }
 }
 
+const BAD_SIGNATURE = 'Invalid signature — token was tampered with or not issued by this server'
+
+// Whether one of the project's keys signed `message`: the current one, then the retired ones that are still accepted.
+function signedByProject(
+  mlDsa: ReturnType<typeof getMlDsa>,
+  signature: Uint8Array,
+  message: Uint8Array,
+  keys: ProjectKeys
+): boolean {
+  const now = Math.floor(Date.now() / 1000)
+  const publicKeys = [keys.current, ...keys.retired.filter(k => k.expiresAt > now).map(k => k.publicKey)]
+  return publicKeys.some(publicKey => mlDsa.verify(signature, message, fromBase64(publicKey)))
+}
+
+// What is checked once the signature is known to be good. The same for both forms of token.
+function acceptClaims(payload: TokenPayload, fromThisProject: boolean): TokenPayload {
+  const now = Math.floor(Date.now() / 1000)
+  if (typeof payload.exp !== 'number') throw new PQAuthError(BAD_SIGNATURE, 'INVALID_PAYLOAD')
+  if (payload.exp < now) {
+    throw new PQAuthError(`Token expired ${now - payload.exp} seconds ago`, 'TOKEN_EXPIRED')
+  }
+  if (!fromThisProject) throw new PQAuthError(BAD_SIGNATURE, 'ISSUER_MISMATCH')
+  // A Mandate token is not a normal token: this function only checks signature and expiry, so it
+  // would say "valid" even for a revoked or suspended mandate. Same rule as POST /verify on the server.
+  if (payload._mandate === true) {
+    throw new PQAuthError('This is a Mandate token. Verify it with mandate.verify()', 'MANDATE_TOKEN')
+  }
+  return payload
+}
+
+// A part of a JWT that holds a JSON object. Null if it does not.
+function decodeJwtObject(text: string): Record<string, unknown> | null {
+  const bytes = fromBase64Url(text)
+  if (!bytes) return null
+  try {
+    const value = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes))
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : null
+  } catch {
+    return null
+  }
+}
+
+// The JWT form, as POST /sign?format=jwt writes it.
+function verifyJwtLocally(jwt: string, keys: ProjectKeys, expectedProjectId: string): TokenPayload {
+  // Without these two, which FIPSign sends with the keys, there is nothing to check a JWT against.
+  if (!keys.algorithm || !keys.issuer) {
+    throw new PQAuthError('Public key response missing algorithm or issuer field', 'NETWORK_ERROR')
+  }
+  const parts     = jwt.split('.')
+  const header    = parts.length === 3 ? decodeJwtObject(parts[0]) : null
+  const claims    = parts.length === 3 ? decodeJwtObject(parts[1]) : null
+  const signature = parts.length === 3 ? fromBase64Url(parts[2]) : null
+  // "crit" names extensions a verifier must understand (RFC 7515, 4.1.11). FIPSign writes none.
+  if (!header || !claims || !signature || 'crit' in header) {
+    throw new PQAuthError('Invalid token format — not a JWT', 'INVALID_TOKEN')
+  }
+  // The algorithm is the one of the project, never the one the token asks for.
+  if (header.alg !== keys.algorithm) {
+    throw new PQAuthError(`Invalid token — this project signs with ${keys.algorithm}`, 'ALGORITHM_MISMATCH')
+  }
+  const message = new TextEncoder().encode(`${parts[0]}.${parts[1]}`)
+  if (!signedByProject(getMlDsa(keys.algorithm), signature, message, keys)) {
+    throw new PQAuthError(BAD_SIGNATURE, 'INVALID_SIGNATURE')
+  }
+  const issuedByThisProject = claims.iss === keys.issuer && keys.issuer.endsWith(`/projects/${expectedProjectId}`)
+  return acceptClaims(claims as TokenPayload, issuedByThisProject)
+}
+
 // The same answer as POST /verify, apart from the revocation list.
 function verifyLocally(
-  token: PQToken,
+  token: PQToken | string,
   keys: ProjectKeys,
   expectedProjectId: string
 ): TokenPayload {
+  if (typeof token === 'string') return verifyJwtLocally(token, keys, expectedProjectId)
   if (typeof token.payload !== 'string' || typeof token.signature !== 'string') {
     throw new PQAuthError('Invalid token — payload and signature must be strings', 'INVALID_TOKEN')
   }
@@ -908,15 +996,11 @@ function verifyLocally(
   if (toBase64(signature) !== token.signature) {
     throw new PQAuthError('Invalid token — signature must be standard base64 with padding and no line breaks', 'INVALID_TOKEN')
   }
+  // A JWT is signed over text with a dot in it, which this form never is: one cannot be passed off as the other.
+  if (token.payload.includes('.')) throw new PQAuthError(BAD_SIGNATURE, 'INVALID_TOKEN')
   const message = new TextEncoder().encode(token.payload)
-  // The current key, then the ones retired by a rotation that are still accepted.
-  const now = Math.floor(Date.now() / 1000)
-  const publicKeys = [keys.current, ...keys.retired.filter(k => k.expiresAt > now).map(k => k.publicKey)]
-  if (!publicKeys.some(publicKey => mlDsa.verify(signature, message, fromBase64(publicKey)))) {
-    throw new PQAuthError(
-      'Invalid signature — token was tampered with or not issued by this server',
-      'INVALID_SIGNATURE'
-    )
+  if (!signedByProject(mlDsa, signature, message, keys)) {
+    throw new PQAuthError(BAD_SIGNATURE, 'INVALID_SIGNATURE')
   }
   let payload: TokenPayload
   try {
@@ -924,22 +1008,7 @@ function verifyLocally(
   } catch {
     throw new PQAuthError('Invalid token payload — not valid UTF-8 JSON', 'INVALID_PAYLOAD')
   }
-  if (payload.exp < now) {
-    throw new PQAuthError(`Token expired ${now - payload.exp} seconds ago`, 'TOKEN_EXPIRED')
-  }
-  // ← NUEVO: validar issuer
-  if (payload._iss !== expectedProjectId) {
-    throw new PQAuthError(
-      'Invalid signature — token was tampered with or not issued by this server',
-      'ISSUER_MISMATCH'
-    )
-  }
-  // A Mandate token is not a normal token: this function only checks signature and expiry, so it
-  // would say "valid" even for a revoked or suspended mandate. Same rule as POST /verify on the server.
-  if (payload._mandate === true) {
-    throw new PQAuthError('This is a Mandate token. Verify it with mandate.verify()', 'MANDATE_TOKEN')
-  }
-  return payload
+  return acceptClaims(payload, payload._iss === expectedProjectId)
 }
 
 // ─── Local certificate verification ──────────────────────────────────────────
@@ -1664,6 +1733,9 @@ interface ProjectKeys {
   current: string
   /** Retired by a rotation and still accepted, until `expiresAt` (Unix seconds). */
   retired: { publicKey: string; expiresAt: number }[]
+  /** The project's algorithm and the `iss` of its JWTs. */
+  algorithm?: string
+  issuer?:    string
 }
 
 function isRetiredKey(key: unknown): key is ProjectKeys['retired'][number] {
@@ -1842,12 +1914,14 @@ export class PQAuth {
           { retryAfter: parseRetryAfter(res.headers?.get?.('Retry-After')) }
         )
       }
-      const data = await res.json() as { publicKey: string; retiredKeys?: unknown }
+      const data = await res.json() as { publicKey: string; retiredKeys?: unknown; algorithm?: unknown; issuer?: unknown }
       if (!data.publicKey) throw new PQAuthError('Public key response missing publicKey field', 'NETWORK_ERROR')
 
       return {
-        current: data.publicKey,
-        retired: Array.isArray(data.retiredKeys) ? data.retiredKeys.filter(isRetiredKey) : [],
+        current:   data.publicKey,
+        retired:   Array.isArray(data.retiredKeys) ? data.retiredKeys.filter(isRetiredKey) : [],
+        algorithm: typeof data.algorithm === 'string' ? data.algorithm : undefined,
+        issuer:    typeof data.issuer === 'string' ? data.issuer : undefined,
       }
     } catch (err) {
       if (err instanceof PQAuthError && err.status !== undefined) throw err   // the failed answer above, as it is
@@ -1884,10 +1958,32 @@ export class PQAuth {
     return this.request<SignResult>('/sign', { method: 'POST', body: JSON.stringify(options) })
   }
 
+  // ── signJwt() ───────────────────────────────────────────────────────────────
+
+  /**
+   * The same as sign(), with the token written as a JWT (RFC 7515, ML-DSA names of RFC 9964), for software that
+   * expects one. Same cost. verify() and revoke() take it as it is, and middleware() reads it from
+   * `Authorization: Bearer`.
+   *
+   * The claims carry `iss`, `jti`, `iat` and `exp`, set by FIPSign: sending one of them, or `nbf`, is an HTTP 400.
+   * `aud` may be sent (a string or a list of strings). verify() does not check it: compare `payload.aud` yourself.
+   *
+   * To verify without this SDK you need a JOSE library that knows ML-DSA and the project's public keys: publish them
+   * from the dashboard. Whoever verifies on their own does not learn about revoked tokens.
+   *
+   * @example
+   * const { token } = await pqauth.signJwt({ sub: 'user_123', aud: 'billing-api' })
+   * res.json({ accessToken: token })
+   */
+  async signJwt(options: SignOptions): Promise<JwtSignResult> {
+    if (!options.sub) throw new PQAuthError('"sub" is required', 'MISSING_SUB')
+    return this.request<JwtSignResult>('/sign?format=jwt', { method: 'POST', body: JSON.stringify(options) })
+  }
+
   // ── verify() ────────────────────────────────────────────────────────────────
 
   /**
-   * Verify a PQAuth token.
+   * Verify a PQAuth token: the object sign() returns, or the JWT string signJwt() returns.
    *
    * Never throws — returns { valid: false, error, failure } on failure.
    *
@@ -1909,11 +2005,11 @@ export class PQAuth {
    * if (!valid && failure === 'rejected') return res.status(401).json({ error: 'Unauthorized' })
    * if (!valid) return res.status(503).set('Retry-After', String(retryAfter ?? 5)).json({ error: 'Try again' })
    */
-  async verify(token: PQToken): Promise<VerifyResult> {
+  async verify(token: PQToken | string): Promise<VerifyResult> {
     return this.localVerify ? this.verifyLocal(token) : this.verifyRemote(token)
   }
 
-  private async verifyRemote(token: PQToken): Promise<VerifyResult> {
+  private async verifyRemote(token: PQToken | string): Promise<VerifyResult> {
     try {
       const { ok, status, data, retryAfter } = await this.send<{
         success?: boolean; valid?: boolean; error?: string; code?: unknown; payload?: TokenPayload
@@ -1936,7 +2032,7 @@ export class PQAuth {
     }
   }
 
-  private async verifyLocal(token: PQToken): Promise<VerifyResult> {
+  private async verifyLocal(token: PQToken | string): Promise<VerifyResult> {
     try {
       const keys = await this.publicKeys.get()
       let payload: TokenPayload
@@ -1969,7 +2065,7 @@ export class PQAuth {
    * @example
    * await pqauth.revoke(token, 'user logged out')
    */
-  async revoke(token: PQToken, reason?: string): Promise<RevokeResult> {
+  async revoke(token: PQToken | string, reason?: string): Promise<RevokeResult> {
     return this.request<RevokeResult>('/revoke', {
       method: 'POST',
       body:   JSON.stringify({ token, reason }),
@@ -2706,7 +2802,7 @@ getCrl: async (): Promise<CaGetCrlResult> => {
      * `UNHASHABLE_DATA` for data JSON cannot carry. A wrong salt is just a
      * mismatch.
      */
-    verify: async (token: PQToken, data: unknown, salt?: string): Promise<VerifyResult & { dataMatches: boolean }> => {
+    verify: async (token: PQToken | string, data: unknown, salt?: string): Promise<VerifyResult & { dataMatches: boolean }> => {
       const text   = zesText(data)
       const result = await this.verify(token)
       if (!result.valid || !result.payload) return { ...result, dataMatches: false }
@@ -2735,6 +2831,9 @@ getCrl: async (): Promise<CaGetCrlResult> => {
   /**
    * Express / Fastify middleware. Node.js only.
    *
+   * Reads `Authorization: Bearer <token>`, where the token is a JWT from signJwt(), or the object from sign() as
+   * `btoa(JSON.stringify(token))`.
+   *
    * Answers 401 only when the token is refused (`failure: 'rejected'`), or when the Authorization
    * header is missing or not a token. When FIPSign could not check the token (rate limit, quota,
    * timeout, network, server error, invalid API key) it answers 503 with
@@ -2758,13 +2857,19 @@ getCrl: async (): Promise<CaGetCrlResult> => {
         return res.status(401).json({ error: 'Authorization header required (Bearer <token>)' })
       }
 
-      let token: PQToken
-      try {
-        const b64     = headerValue.slice(7)
-        const decoded = atob(b64)
-        token = JSON.parse(decoded)
-      } catch {
-        return res.status(401).json({ error: 'Invalid token format' })
+      // A JWT is sent as it is; the other token object goes as base64 of its JSON, which never has a dot.
+      const bearer = headerValue.slice(7)
+      let token: PQToken | string
+      if (bearer.includes('.')) {
+        token = bearer
+      } else {
+        try {
+          token = JSON.parse(atob(bearer)) as PQToken
+        } catch {
+          return res.status(401).json({ error: 'Invalid token format' })
+        }
+        // A string here would be taken for a JWT.
+        if (typeof token !== 'object' || token === null) return res.status(401).json({ error: 'Invalid token format' })
       }
 
       const result = await this.verify(token)
