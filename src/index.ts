@@ -300,6 +300,11 @@ export interface Mandate {
   updatedAt:        number
   /** true when the mandate was emitted with `agentPublicKey`: every verify then needs the agent's signature. */
   requiresAgentSignature: boolean
+  /**
+   * Present, and true, when an emergency rotation of the project keys cut this mandate: `status` is then 'revoked' and it
+   * can never be verified again.
+   */
+  keyRevoked?:      boolean
 }
 
 export interface MandateEmitOptions {
@@ -516,6 +521,11 @@ export interface MandatePublicKey {
   recordedAt:  number
   /** Unix seconds: when the project rotated it away. null for the current key and for a key retired before the history existed. */
   retiredAt:   number | null
+  /**
+   * Unix seconds: when an emergency rotation stopped accepting this key; null otherwise. FIPSign always sends it; optional
+   * because an export saved before emergency rotations existed does not have it.
+   */
+  revokedAt?:  number | null
 }
 
 export interface MandatePublicKeysResult {
@@ -2118,7 +2128,7 @@ export class PQAuth {
 
     /**
      * Issue a certificate signed by this project's CA.
-     * Costs 1 token per call.
+     * Token cost: see https://fipsign.dev/guide#cost02
      */
     issue: (options: CaIssueCertOptions): Promise<CaIssueCertResult> =>
       this.request<CaIssueCertResult>('/ca/issue', {
@@ -2128,7 +2138,7 @@ export class PQAuth {
 
     /**
      * Revoke a certificate immediately.
-     * Costs 1 token per call.
+     * Token cost: see https://fipsign.dev/guide#cost02
      */
     revokeCert: (certId: string, reason?: string): Promise<CaRevokeCertResult> =>
       this.request<CaRevokeCertResult>('/ca/revoke', {
@@ -2775,8 +2785,8 @@ getCrl: async (): Promise<CaGetCrlResult> => {
 
     /**
      * Hashes `data` locally (keys sorted recursively for a deterministic result
-     * regardless of key order) and signs only the hash. Costs 1 token, same as
-     * a regular sign() call.
+     * regardless of key order) and signs only the hash. Costs the same as a
+     * regular sign() call.
      *
      * The result has `hash` (what was signed) and `salt`. With `salted: false`
      * the hash is a plain SHA-256 of the data and there is no salt: use it only
