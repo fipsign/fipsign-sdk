@@ -270,6 +270,8 @@ export interface CrlEntry {
   certId:    string
   revokedAt: number
   reason:    string | null
+  /** X.509 CAs: the serial number of the revoked certificate, in hex. It is what a certificate is recognized by. */
+  serial?:   string
 }
 
 export interface CaGetCrlResult {
@@ -308,6 +310,66 @@ export interface VerifyCertResult {
   valid:  boolean
   cert?:  PQCert | string  // PQCert para pqcert, string PEM para x509
   error?: string
+  /** Who the certificate belongs to. Only when `valid`. */
+  certId?:    string
+  subject?:   string
+  publicKey?: string   // base64
+  expiresAt?: number   // Unix seconds
+}
+
+export interface CaRootResult {
+  caId:            string
+  subject:         string
+  format:          'pqcert' | 'x509'
+  expiresAt:       number
+  /** The CA_ROOT object of a PQCert CA, or the PEM string of an X.509 CA. */
+  rootCertificate: PQCert | string
+}
+
+export interface CaAuthenticateOptions {
+  /** The certificate that was presented: a PQCert object, or a PEM string (X.509). */
+  certificate:       PQCert | string
+  /** The root certificate of your CA, which you keep yourself: it is what the certificate is checked against. */
+  rootCertificate:   PQCert | string
+  /** The challenge you made with createChallenge() for this attempt. */
+  challenge:         string
+  /** The name of your service, the same the device passed to signChallenge(). */
+  audience:          string
+  /** What the device answered: signChallenge(). */
+  signature:         string
+  /**
+   * The revocation list to check against (the result of ca.getCrl()). Leave it out and the SDK asks FIPSign for it and
+   * keeps it for 5 minutes. Pass your own to decide when it is downloaded, for example on a gateway with no connection.
+   */
+  crl?:              CaGetCrlResult | SignedCrl
+  /** The oldest revocation list accepted, counted from the moment the CA signed it. Default 3600 (one hour). */
+  maxCrlAgeSeconds?: number
+}
+
+export type CaAuthenticateErrorCode =
+  | 'INVALID_ARGUMENT'    // something in the options is missing or of the wrong type
+  | 'INVALID_CERT'        // not a certificate issued by this CA
+  | 'CERT_EXPIRED'        // it, or the root, is past its date
+  | 'CERT_NOT_YET_VALID'
+  | 'INVALID_SIGNATURE'   // whoever answered does not hold the private key of the certificate
+  | 'CERT_REVOKED'
+  | 'CRL_UNAVAILABLE'     // the list could not be obtained, so revocation could not be checked
+  | 'INVALID_CRL'         // the list is not one this CA signed
+  | 'CRL_TOO_OLD'
+
+export type CaAuthenticateResult =
+  | { valid: true;  certId: string; subject: string; publicKey: string; expiresAt: number; meta?: Record<string, unknown> }
+  | { valid: false; code: CaAuthenticateErrorCode; error: string }
+
+export interface SignChallengeOptions {
+  /** The device's own certificate. */
+  certificate: PQCert | string
+  /** The private key that goes with it: from generateKeyPair() (JavaScript) or generate_key_pair() (Python). */
+  secretKey:   string
+  /** The challenge the service sent. */
+  challenge:   string
+  /** The name of the service that is asking. A signature made for one service is refused by any other. */
+  audience:    string
 }
 
 // ─── Mandate types ────────────────────────────────────────────────────────────
@@ -1390,6 +1452,218 @@ function verifyCertLocally(cert: PQCert, rootCert: PQCert): void {
   }
 }
 
+// What a verified certificate says about its holder.
+interface CertificateHolder {
+  certId:    string
+  serial?:   string   // X.509
+  subject:   string
+  publicKey: string
+  expiresAt: number
+  meta?:     Record<string, unknown>
+}
+
+// The serial number of an X.509 certificate as the revocation list writes it (lowercase hex, no leading zeros), read
+// straight from the DER: Certificate → TBSCertificate → [0] version → serialNumber. FIPSign issues each certificate with
+// certId = "cert_" + serial.
+function x509Serial(pem: string): string {
+  const bad = (): never => { throw new PQAuthError('Not an X.509 certificate in PEM form', 'INVALID_CERT') }
+  let der: Uint8Array
+  try {
+    der = fromBase64(pem.replace(/-----[^-]+-----/g, '').replace(/\s/g, ''))
+  } catch {
+    return bad()
+  }
+  let at = 0
+  // Reads a tag and its length and leaves `at` on the first byte of the content.
+  const open = (tag: number): number => {
+    if (der[at++] !== tag) bad()
+    let length = der[at++] ?? bad()
+    if (length & 0x80) {
+      let size = length & 0x7f
+      length = 0
+      while (size--) length = length * 256 + (der[at++] ?? bad())
+    }
+    if (at + length > der.length) bad()
+    return length
+  }
+  open(0x30)
+  open(0x30)
+  if (der[at] === 0xa0) {
+    const version = open(0xa0)
+    at += version
+  }
+  const length = open(0x02)
+  return Array.from(der.subarray(at, at + length), b => b.toString(16).padStart(2, '0')).join('').replace(/^0+/, '')
+}
+
+const OID_ML_DSA_65        = '2.16.840.1.101.3.4.3.18'
+const OID_COMMON_NAME      = '2.5.4.3'
+const OID_BASIC_CONSTRAINT = '2.5.29.19'
+const CLOCK_SKEW_SECONDS   = 300   // a verifier whose clock is a little behind still takes a certificate just issued
+
+// Checks an X.509 certificate against the root of its CA and returns what it says about its holder.
+async function verifyX509Locally(certPem: string, rootPem: string): Promise<CertificateHolder> {
+  const { AsnConvert }  = await import('@peculiar/asn1-schema')
+  const { Certificate, BasicConstraints } = await import('@peculiar/asn1-x509')
+  const fail = (message: string, code = 'INVALID_CERT'): never => { throw new PQAuthError(message, code) }
+
+  const parse = (pem: string) => {
+    const der = fromBase64(pem.replace(/-----[^-]+-----/g, '').replace(/\s/g, ''))
+    return AsnConvert.parse(der.buffer.slice(der.byteOffset, der.byteOffset + der.byteLength) as ArrayBuffer, Certificate)
+  }
+  const cert = parse(certPem)
+  let root: ReturnType<typeof parse>
+  try {
+    root = parse(rootPem)
+  } catch {
+    return fail('rootCertificate is not a certificate in PEM form', 'INVALID_ARGUMENT')
+  }
+  const isCa = (c: typeof cert): boolean => {
+    const extension = c.tbsCertificate.extensions?.find(e => e.extnID === OID_BASIC_CONSTRAINT)
+    return extension ? AsnConvert.parse(extension.extnValue.buffer as ArrayBuffer, BasicConstraints).cA === true : false
+  }
+  const time = (t: { utcTime?: Date; generalTime?: Date }) => Math.floor(((t.utcTime ?? t.generalTime) as Date).getTime() / 1000)
+
+  const now       = Math.floor(Date.now() / 1000)
+  const expiresAt = time(cert.tbsCertificate.validity.notAfter)
+  if (expiresAt < now) fail('Certificate has expired', 'CERT_EXPIRED')
+  if (time(root.tbsCertificate.validity.notAfter) < now) fail('Root CA certificate has expired', 'ROOT_CERT_EXPIRED')
+  if (time(cert.tbsCertificate.validity.notBefore) > now + CLOCK_SKEW_SECONDS) fail('Certificate is not valid yet', 'CERT_NOT_YET_VALID')
+
+  const certAlg = cert.signatureAlgorithm.algorithm
+  if (certAlg !== OID_ML_DSA_65) fail(`Unsupported signature algorithm: ${certAlg}. Expected ML-DSA-65 (${OID_ML_DSA_65})`)
+  const rootAlg = root.signatureAlgorithm.algorithm
+  if (rootAlg !== OID_ML_DSA_65) fail(`Unsupported root CA algorithm: ${rootAlg}. Expected ML-DSA-65 (${OID_ML_DSA_65})`)
+
+  if (!isCa(root)) fail('The root certificate is not a CA certificate')
+  if (isCa(cert))  fail('This is a CA certificate, not a certificate issued to a device')
+
+  // The BIT STRING may or may not come with its "unused bits" byte.
+  const bits = (buffer: ArrayBuffer, size: number, what: string): Uint8Array => {
+    const bytes = new Uint8Array(buffer)
+    if (bytes.length === size) return bytes
+    if (bytes.length === size + 1 && bytes[0] === 0x00) return bytes.slice(1)
+    return fail(`Unexpected ${what} size: ${bytes.length} bytes (expected ${size} or ${size + 1} for ML-DSA-65)`)
+  }
+  const rootKey   = bits(root.tbsCertificate.subjectPublicKeyInfo.subjectPublicKey, 1952, 'public key')
+  const signature = bits(cert.signatureValue, 3309, 'signature')
+  // The signed message is the DER of the TBSCertificate.
+  const signed    = new Uint8Array(AsnConvert.serialize(cert.tbsCertificate))
+  if (!ml_dsa65.verify(signature, signed, rootKey)) fail('Invalid certificate signature — not signed by this root CA')
+
+  const name  = (n: typeof cert.tbsCertificate.issuer) => toBase64(new Uint8Array(AsnConvert.serialize(n)))
+  if (name(cert.tbsCertificate.issuer) !== name(root.tbsCertificate.subject)) fail('Certificate was not issued by this CA')
+
+  let subject = ''
+  for (const rdn of cert.tbsCertificate.subject) {
+    for (const attribute of rdn) if (attribute.type === OID_COMMON_NAME) subject = attribute.value.toString()
+  }
+  const serial = x509Serial(certPem)
+  return {
+    certId:    `cert_${serial}`,
+    serial,
+    subject,
+    publicKey: toBase64(bits(cert.tbsCertificate.subjectPublicKeyInfo.subjectPublicKey, 1952, 'public key')),
+    expiresAt,
+  }
+}
+
+// The same for a PQCert certificate.
+function verifyPqCertHolder(cert: PQCert, rootCert: PQCert): CertificateHolder {
+  verifyCertLocally(cert, rootCert)
+  return {
+    certId:    cert.id,
+    subject:   cert.subject,
+    publicKey: cert.publicKey,
+    expiresAt: cert.expiresAt as number,
+    ...(cert.meta !== undefined ? { meta: cert.meta } : {}),
+  }
+}
+
+// ─── Proof that the holder of a certificate has its private key ──────────────
+
+/** A new challenge: 32 random bytes, in hex. Make one for every attempt and accept it only once. */
+export function createChallenge(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('')
+}
+
+// What a device signs. It says what the signature is for, so that it cannot be taken for a signature of anything else.
+function challengeMessage(certId: string, audience: string, challenge: string): Uint8Array {
+  return new TextEncoder().encode(canonicalizeForSigning({ type: 'fipsign-cert-auth', certId, audience, challenge }))
+}
+
+function requireText(value: unknown, name: string): asserts value is string {
+  if (typeof value !== 'string' || value === '') throw new PQAuthError(`"${name}" is required`, 'INVALID_ARGUMENT')
+}
+
+/**
+ * On the device: answer the challenge of a service, to prove that it holds the private key of its certificate.
+ * Offline, no API key needed, and the private key never leaves the device.
+ *
+ * @example
+ * const signature = signChallenge({ certificate, secretKey, challenge, audience: 'doors.example.com' })
+ */
+export function signChallenge(options: SignChallengeOptions): string {
+  const { certificate, secretKey, challenge, audience } = options
+  requireText(challenge, 'challenge')
+  requireText(audience, 'audience')
+  requireText(secretKey, 'secretKey')
+  const certId = typeof certificate === 'string' ? `cert_${x509Serial(certificate)}` : certificate?.id
+  requireText(certId, 'certificate')
+
+  let key: Uint8Array
+  try {
+    key = fromBase64(secretKey)
+  } catch {
+    throw new PQAuthError('"secretKey" is not valid base64', 'INVALID_SECRET_KEY')
+  }
+  // 4032 bytes is the key generateKeyPair() returns; 32 bytes is the seed generate_key_pair() of the Python SDK returns.
+  if (key.length === 32) {
+    const seed = key
+    key = ml_dsa65.keygen(seed).secretKey
+    seed.fill(0)
+  }
+  if (key.length !== 4032) {
+    throw new PQAuthError(`"secretKey" is not an ML-DSA-65 private key (${key.length} bytes; expected 4032, or a seed of 32)`, 'INVALID_SECRET_KEY')
+  }
+  try {
+    return toBase64(ml_dsa65.sign(challengeMessage(certId, audience, challenge), key))
+  } finally {
+    key.fill(0)
+  }
+}
+
+// ─── The revocation list that ca.authenticate() keeps ────────────────────────
+
+const CRL_RENEW_MS                = 5 * 60_000   // ask for the list again after this
+const DEFAULT_MAX_CRL_AGE_SECONDS = 3_600
+
+class RevocationListCache {
+  private list?:    CaGetCrlResult
+  private loadedAt  = 0
+  private request?: Promise<CaGetCrlResult>
+
+  constructor(private readonly load: () => Promise<CaGetCrlResult>) {}
+
+  async get(maxAgeSeconds: number): Promise<CaGetCrlResult> {
+    const list   = this.list
+    const usable = list !== undefined && Date.now() / 1000 - list.generatedAt <= maxAgeSeconds
+    if (usable && Date.now() - this.loadedAt < CRL_RENEW_MS) return list
+    // Due for renewal and still young enough: a renewal that fails keeps it.
+    return usable ? this.ask().catch(() => list) : this.ask()
+  }
+
+  // One request at a time, shared by everyone waiting for it.
+  private ask(): Promise<CaGetCrlResult> {
+    if (!this.request) {
+      this.request = this.load()
+        .then(list => { this.list = list; this.loadedAt = Date.now(); return list })
+        .finally(() => { this.request = undefined })
+    }
+    return this.request
+  }
+}
+
 // ─── Local revocation list verification ──────────────────────────────────────
 
 function crlFail(message: string, code: string): never {
@@ -1403,7 +1677,6 @@ async function x509RootPublicKey(rootPem: string): Promise<Uint8Array> {
   const der  = fromBase64(rootPem.replace(/-----[^-]+-----/g, '').replace(/\s/g, ''))
   const root = AsnConvert.parse(der.buffer.slice(der.byteOffset, der.byteOffset + der.byteLength), Certificate)
 
-  const OID_ML_DSA_65 = '2.16.840.1.101.3.4.3.18'
   if (root.signatureAlgorithm.algorithm !== OID_ML_DSA_65) {
     crlFail(`Unsupported root CA algorithm: ${root.signatureAlgorithm.algorithm}. Expected ML-DSA-65 (${OID_ML_DSA_65})`, 'UNSUPPORTED_ALGORITHM')
   }
@@ -2200,6 +2473,7 @@ export class PQAuth {
   private readonly localVerify: boolean
   private readonly projectId?:  string  // ← NUEVO
   private readonly publicKeys = new ProjectKeyCache(() => this.fetchPublicKeys())
+  private readonly revocationList = new RevocationListCache(() => this.ca.getCrl())
 
   constructor(options: PQAuthOptions | string) {
     if (typeof options === 'string') {
@@ -2578,14 +2852,100 @@ getCrl: async (): Promise<CaGetCrlResult> => {
 },
 
     /**
+     * The root certificate of your CA: what certificates are checked against. Free — no token cost.
+     * Download it once and keep it with whoever verifies.
+     */
+    getRoot: (): Promise<CaRootResult> =>
+      this.request<CaRootResult>('/ca/root'),
+
+    /**
+     * Is whoever presented this certificate really its holder, and is the certificate still good? One call that checks:
+     * that your CA issued it and it has not expired, that the one answering holds its private key, and that it has not
+     * been revoked. Never throws — returns { valid: false, code, error } on any failure, and refuses when revocation
+     * cannot be checked.
+     *
+     * 1. The service makes a challenge (createChallenge()) and sends it to the device.
+     * 2. The device answers with signChallenge(), and sends its certificate.
+     * 3. The service calls authenticate().
+     *
+     * @example
+     * const challenge = createChallenge()                    // send it to the device, and use it only once
+     * // on the device: signChallenge({ certificate, secretKey, challenge, audience: 'doors.example.com' })
+     * const who = await pqauth.ca.authenticate({
+     *   certificate, signature, challenge, audience: 'doors.example.com', rootCertificate,
+     * })
+     * if (!who.valid) return reject(who.code)
+     * open(who.subject)
+     */
+    authenticate: async (options: CaAuthenticateOptions): Promise<CaAuthenticateResult> => {
+      const refuse = (code: CaAuthenticateErrorCode, error: string): CaAuthenticateResult => ({ valid: false, code, error })
+      const message = (err: unknown) => err instanceof Error ? err.message : 'Unknown error'
+      let holder: CertificateHolder
+      let rootCertificate: PQCert | string
+      try {
+        const { certificate, challenge, audience, signature } = options
+        rootCertificate = options.rootCertificate
+        requireText(challenge, 'challenge')
+        requireText(audience, 'audience')
+        requireText(signature, 'signature')
+        if (typeof certificate === 'string') {
+          requireText(rootCertificate, 'rootCertificate')
+          holder = await verifyX509Locally(certificate, rootCertificate)
+        } else {
+          if (!certificate || !rootCertificate || typeof rootCertificate !== 'object') {
+            return refuse('INVALID_ARGUMENT', '"certificate" and "rootCertificate" are required, both of the same format')
+          }
+          holder = verifyPqCertHolder(certificate, rootCertificate)
+        }
+      } catch (err) {
+        const code = err instanceof PQAuthError ? err.code : ''
+        if (code === 'INVALID_ARGUMENT') return refuse('INVALID_ARGUMENT', message(err))
+        if (code === 'CERT_EXPIRED' || code === 'ROOT_CERT_EXPIRED') return refuse('CERT_EXPIRED', message(err))
+        if (code === 'CERT_NOT_YET_VALID') return refuse('CERT_NOT_YET_VALID', message(err))
+        return refuse('INVALID_CERT', message(err))
+      }
+
+      let holds = false
+      try {
+        holds = ml_dsa65.verify(fromBase64(options.signature), challengeMessage(holder.certId, options.audience, options.challenge), fromBase64(holder.publicKey))
+      } catch {
+        holds = false   // a signature of the wrong size or encoding is simply not a valid signature
+      }
+      if (!holds) return refuse('INVALID_SIGNATURE', 'The answer to the challenge was not signed with the private key of this certificate')
+
+      // Last, so that nobody without a valid certificate and its key causes a request to FIPSign.
+      const maxAge = options.maxCrlAgeSeconds ?? DEFAULT_MAX_CRL_AGE_SECONDS
+      let list: CaGetCrlResult | SignedCrl
+      try {
+        list = options.crl ?? await this.revocationList.get(maxAge)
+      } catch (err) {
+        return refuse('CRL_UNAVAILABLE', `Revocation could not be checked: ${message(err)}`)
+      }
+      let generatedAt: number
+      try {
+        generatedAt = await verifyCrlLocally(list, rootCertificate)
+      } catch (err) {
+        return refuse('INVALID_CRL', message(err))
+      }
+      if (!(Date.now() / 1000 - generatedAt <= maxAge)) return refuse('CRL_TOO_OLD', `The revocation list is older than ${maxAge} seconds`)
+      const entries = ('signature' in list ? list.revokedCerts : (list.raw as unknown as SignedCrl).revokedCerts)
+      if (entries.some(e => e.certId === holder.certId || (holder.serial !== undefined && e.serial === holder.serial))) {
+        return refuse('CERT_REVOKED', 'This certificate has been revoked')
+      }
+
+      const { serial: _serial, ...who } = holder
+      return { valid: true, ...who }
+    },
+
+    /**
      * Verify a certificate entirely offline using the CA root certificate.
      * No API call — uses ML-DSA-65 locally.
-     * Does NOT check revocation — call getCrl() and isCertRevoked() for that.
+     * Does NOT check revocation, nor that whoever presents it holds its private key: ca.authenticate() checks all three.
      */
     verifyCert: (cert: PQCert, rootCert: PQCert): VerifyCertResult => {
       try {
-        verifyCertLocally(cert, rootCert)
-        return { valid: true, cert }
+        const { certId, subject, publicKey, expiresAt } = verifyPqCertHolder(cert, rootCert)
+        return { valid: true, cert, certId, subject, publicKey, expiresAt }
       } catch (err) {
         const message = err instanceof PQAuthError ? err.message : 'Unknown error'
         return { valid: false, error: message }
@@ -2596,16 +2956,16 @@ getCrl: async (): Promise<CaGetCrlResult> => {
      * Check if a certificate appears in a CRL.
      * Offline — pass the result of getCrl().
      *
-     * Accepts either a PQCert object (pqcert format) or a certId string (x509 format).
-     * The certId string is returned in the `meta.certId` field of ca.issue().
+     * Accepts the certificate itself (a PQCert object, or the PEM string of an X.509 certificate) or its certId.
      *
-     * @example — PQCert format
-     * const revoked = pqauth.ca.isCertRevoked(cert, crl)
-     *
-     * @example — X.509 format
-     * const revoked = pqauth.ca.isCertRevoked(meta.certId, crl)
+     * @example
+     * const revoked = pqauth.ca.isCertRevoked(cert, list.crl)
      */
     isCertRevoked: (certOrId: PQCert | string, crl: CrlEntry[]): boolean => {
+      if (typeof certOrId === 'string' && certOrId.includes('-----BEGIN')) {
+        const serial = x509Serial(certOrId)
+        return crl.some(entry => entry.serial === serial || entry.certId === `cert_${serial}`)
+      }
       const id = typeof certOrId === 'string' ? certOrId : certOrId.id
       return crl.some(entry => entry.certId === id)
     },
@@ -2643,7 +3003,7 @@ getCrl: async (): Promise<CaGetCrlResult> => {
      * No API call — parses the PEM locally and verifies the ML-DSA-65 signature.
      *
      * Only for X.509 format CAs. For PQCert format use ca.verifyCert() instead.
-     * Does NOT check revocation — call getCrl() and isCertRevoked() for that.
+     * Does NOT check revocation, nor that whoever presents it holds its private key: ca.authenticate() checks all three.
      *
      * Never throws — returns { valid: false, error } on any failure.
      *
@@ -2653,107 +3013,8 @@ getCrl: async (): Promise<CaGetCrlResult> => {
      */
     verifyX509Cert: async (certPem: string, rootPem: string): Promise<VerifyCertResult> => {
       try {
-        const { AsnConvert }  = await import('@peculiar/asn1-schema')
-        const { Certificate } = await import('@peculiar/asn1-x509')
-
-        // ── Parsear ambos certs desde PEM ───────────────────────────────────
-        const pemToDer = (pem: string): Uint8Array => {
-          const b64    = pem.replace(/-----[^-]+-----/g, '').replace(/\s/g, '')
-          const binary = atob(b64)
-          const bytes  = new Uint8Array(binary.length)
-          for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-          return bytes
-        }
-
-        const certDer = pemToDer(certPem)
-        const rootDer = pemToDer(rootPem)
-
-        const cert = AsnConvert.parse(
-          certDer.buffer.slice(certDer.byteOffset, certDer.byteOffset + certDer.byteLength),
-          Certificate
-        )
-        const root = AsnConvert.parse(
-          rootDer.buffer.slice(rootDer.byteOffset, rootDer.byteOffset + rootDer.byteLength),
-          Certificate
-        )
-
-        // ── Verificar expiración del leaf ──────────────────────────────────
-        const now      = new Date()
-        const notAfter = cert.tbsCertificate.validity.notAfter.utcTime
-          ?? cert.tbsCertificate.validity.notAfter.generalTime
-        if (notAfter && notAfter < now) {
-          return { valid: false, error: 'Certificate has expired' }
-        }
-
-        // ── Verificar vigencia del root CA ──────────────────────────────────
-        const rootNotAfter = root.tbsCertificate.validity.notAfter.utcTime
-          ?? root.tbsCertificate.validity.notAfter.generalTime
-        if (rootNotAfter && rootNotAfter < now) {
-          return { valid: false, error: 'Root CA certificate has expired' }
-        }
-
-        // ── Verificar algoritmo de firma ────────────────────────────────────────
-        const OID_ML_DSA_65 = '2.16.840.1.101.3.4.3.18'
-
-        const certAlg = cert.signatureAlgorithm.algorithm
-        if (certAlg !== OID_ML_DSA_65) {
-          return {
-            valid: false,
-            error: `Unsupported signature algorithm: ${certAlg}. Expected ML-DSA-65 (${OID_ML_DSA_65})`,
-          }
-        }
-
-        const rootAlg = root.signatureAlgorithm.algorithm
-        if (rootAlg !== OID_ML_DSA_65) {
-          return {
-            valid: false,
-            error: `Unsupported root CA algorithm: ${rootAlg}. Expected ML-DSA-65 (${OID_ML_DSA_65})`,
-          }
-        }
-
-        // ── Extraer public key del root cert ────────────────────────────────────
-        // subjectPublicKeyInfo.subjectPublicKey es un ArrayBuffer del BIT STRING content.
-        // Dependiendo de la versión de @peculiar/asn1-x509, puede incluir o no
-        // el byte 0x00 de unused-bits al inicio. ML-DSA-65 public key = 1952 bytes raw.
-        // Estrategia robusta: probar con y sin el primer byte.
-        const spkiRaw = new Uint8Array(root.tbsCertificate.subjectPublicKeyInfo.subjectPublicKey)
-        let publicKey: Uint8Array
-        if (spkiRaw.length === 1952) {
-          publicKey = spkiRaw                // ya son los bytes raw
-        } else if (spkiRaw.length === 1953 && spkiRaw[0] === 0x00) {
-          publicKey = spkiRaw.slice(1)       // skip unused-bits byte
-        } else {
-          return {
-            valid: false,
-            error: `Unexpected public key size: ${spkiRaw.length} bytes (expected 1952 or 1953 for ML-DSA-65)`,
-          }
-        }
-
-        // ── Extraer TBS y firma del device cert ─────────────────────────────
-        // El mensaje a verificar es la serialización DER del TBSCertificate.
-        const tbsDer = new Uint8Array(AsnConvert.serialize(cert.tbsCertificate))
-        // signatureValue: mismo tratamiento robusto para unused-bits byte
-        const sigRaw = new Uint8Array(cert.signatureValue)
-        let signature: Uint8Array
-        if (sigRaw.length === 3309) {
-          signature = sigRaw                 // ya son los bytes raw
-        } else if (sigRaw.length === 3310 && sigRaw[0] === 0x00) {
-          signature = sigRaw.slice(1)        // skip unused-bits byte
-        } else {
-          return {
-            valid: false,
-            error: `Unexpected signature size: ${sigRaw.length} bytes (expected 3309 or 3310 for ML-DSA-65)`,
-          }
-        }
-
-        // ── Verificar firma ML-DSA-65 ───────────────────────────────────────
-        // OID ML-DSA-65: 2.16.840.1.101.3.4.3.18 (RFC 9881 final)
-        const valid = ml_dsa65.verify(signature, tbsDer, publicKey)
-
-        return valid
-          ? { valid: true, cert: certPem }
-          : { valid: false, error: 'Invalid certificate signature — not signed by this root CA' }
-
+        const { certId, subject, publicKey, expiresAt } = await verifyX509Locally(certPem, rootPem)
+        return { valid: true, cert: certPem, certId, subject, publicKey, expiresAt }
       } catch (err) {
         return {
           valid: false,
