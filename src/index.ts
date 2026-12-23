@@ -25,9 +25,10 @@ export interface SignOptions {
   expiresInSeconds?: number
   /**
    * Any additional fields are stored in the token payload and returned on verify().
-   * Field names starting with `_` are reserved for the server. `_iss` (issuer) is set
-   * automatically and ignored if provided; any other `_` field makes the request fail with
-   * HTTP 400 (for example `_mandate`, which only Mandate tokens carry).
+   * Field names starting with `_` are reserved for the server. `_iss` (issuer) and `_iatms`
+   * (issued at, in milliseconds) are set automatically and ignored if provided; any other `_`
+   * field makes the request fail with HTTP 400 (for example `_mandate`, which only Mandate
+   * tokens carry).
    */
   [key: string]:     unknown
 }
@@ -107,6 +108,15 @@ export interface RevokeResult {
   revokedAt: number
   sub:       string
   expiresAt: number
+  note:      string
+}
+
+export interface RevokeSubjectResult {
+  success:   boolean
+  message:   string
+  sub:       string
+  /** Unix seconds: what was signed for `sub` until this instant is revoked. */
+  revokedAt: number
   note:      string
 }
 
@@ -2085,6 +2095,32 @@ export class PQAuth {
     return this.request<RevokeResult>('/revoke', {
       method: 'POST',
       body:   JSON.stringify({ token, reason }),
+    })
+  }
+
+  // ── revokeSubject() ─────────────────────────────────────────────────────────
+
+  /**
+   * Revoke every token signed for a `sub` until now, without having any of them: sign a user out
+   * of every device after a lost phone, a changed password or a closed account. Tokens signed
+   * afterwards work as usual. Works for both forms, sign() and signJwt().
+   *
+   * verify() against the API rejects the revoked tokens. Whoever verifies on their own machine
+   * (`localVerify`, the published keys of a JWT) does not learn about it and keeps accepting them
+   * until they expire. Mandates have their own: mandate.revoke().
+   *
+   * Needs a key with full access or with the "Tokens" permissions.
+   *
+   * Token cost: see https://fipsign.dev/guide#cost02
+   *
+   * @example
+   * await pqauth.revokeSubject('user_123', 'password changed')
+   */
+  async revokeSubject(sub: string, reason?: string): Promise<RevokeSubjectResult> {
+    if (!sub) throw new PQAuthError('"sub" is required', 'MISSING_SUB')
+    return this.request<RevokeSubjectResult>('/revoke-subject', {
+      method: 'POST',
+      body:   JSON.stringify({ sub, reason }),
     })
   }
 
