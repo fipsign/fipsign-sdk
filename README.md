@@ -220,15 +220,45 @@ The receipt of `revokeAll()` is checked the same way, with `verifyMandateRevocat
 
 `verifyMandateReceipt()` and `verifyMandateExport()` never throw and need no API key. A signature proves what FIPSign recorded and when; it does not prove that your service made the request. Events are kept for 365 days.
 
+## Recognize a device by its certificate
+
+Your CA issues each device a certificate. When the device connects, `ca.authenticate()` answers in one call whether it is who it says: the certificate is from your CA and in date, whoever sends it holds its private key, and it has not been revoked.
+
+```typescript
+import { PQAuth, createChallenge, signChallenge, generateKeyPair } from 'fipsign-sdk'
+
+// Once, when the device is set up. The private key stays on the device.
+const { publicKey, secretKey } = await generateKeyPair()
+const { certificate } = await fipsign.ca.issue({ subject: 'door-17', publicKey, expiresInSeconds: 365 * 24 * 3600 })
+const { rootCertificate } = await fipsign.ca.getRoot()   // keep it with your service
+
+// Each time the device connects.
+const challenge = createChallenge()                       // service: send it to the device, accept it once
+const signature = signChallenge({ certificate, secretKey, challenge, audience: 'doors.example.com' })  // device
+
+const who = await fipsign.ca.authenticate({               // service
+  certificate, signature, challenge, audience: 'doors.example.com', rootCertificate,
+})
+if (!who.valid) throw new Error(who.code)                 // INVALID_CERT, CERT_REVOKED, INVALID_SIGNATURE...
+console.log(who.subject, who.certId)                      // 'door-17'
+```
+
+- **`challenge`** is yours to keep: make a new one for each attempt, expire it after a short time and never accept it twice. Without that, a copied answer works again.
+- **`audience`** is the name of your service. It stops another service from passing on to you the answer a device gave to it.
+- **Revocation** is checked against the signed list of your CA. The SDK downloads it and keeps it for 5 minutes, so a revocation takes effect within that time. If the list cannot be obtained, or is older than `maxCrlAgeSeconds` (one hour by default), the answer is a refusal. Without a connection, pass the list you downloaded as `crl`.
+- `signChallenge()` and the certificate check work offline, with PQCert and X.509 certificates, and between the JavaScript and Python SDKs.
+
+`ca.verifyCert()` and `ca.verifyX509Cert()` check the certificate only: they also say who it belongs to (`subject`, `certId`), but a certificate is public, so it does not prove who is sending it.
+
 ## Check the revocation list of your CA
 
 `ca.getCrl()` returns the certificates your CA has revoked, and the list is signed by the CA (ML-DSA-65). `ca.verifyCrl()` checks that signature offline, so a list that was altered on the way, or that belongs to another CA, is not taken as good:
 
 ```typescript
 const list  = await fipsign.ca.getCrl()
-const check = await fipsign.ca.verifyCrl(list, rootCert)  // the CA_ROOT you saved when the CA was created (a PEM string for an X.509 CA)
+const check = await fipsign.ca.verifyCrl(list, rootCert)  // the root of your CA, from ca.getRoot() (a PEM string for an X.509 CA)
 if (!check.valid) throw new Error(check.error)
-if (fipsign.ca.isCertRevoked(cert, list.crl)) throw new Error('revoked')
+if (fipsign.ca.isCertRevoked(cert, list.crl)) throw new Error('revoked')   // the certificate (object or PEM) or its certId
 ```
 
 The signature covers `generatedAt`, so an old list cannot pass as a new one, but a correctly signed old list is still valid: `check.generatedAt` tells you when it was made, and how old a list you accept is up to you. Details: the CA chapter of the [guide](https://fipsign.dev/guide).
