@@ -103,6 +103,40 @@ const { payload } = await jwtVerify(token, keys, { issuer, audience: 'billing-ap
 
 Whoever verifies this way does not learn about revoked tokens, and after an emergency rotation accepts the old ones until it refreshes its copy of the keys (`jose` keeps it up to 10 minutes).
 
+## What a mandate can spend
+
+A mandate says what an agent may do (`scope`), for how long, and up to how much. The budget is in your own unit: money, e-mails, records.
+
+```typescript
+const { mandate } = await fipsign.mandate.emit({
+  agentId: 'payer', issuedBy: 'finance@acme.com', scope: ['pay', 'email'], expiresInSeconds: 3600,
+  unit: 'USDC', decimals: 6,          // with decimals, every amount is a string
+  budgetTotal: '500',                 // null: no limit · '0': nothing
+  limits: {
+    pay:   { maxPerCall: '100', maxTotal: '400', maxCalls: 20 },
+    email: { cost: '0', maxCalls: 50 },   // fixed cost: the caller cannot choose it
+  },
+})
+
+const check = await fipsign.mandate.verify(mandate.token, 'pay', '12.5', {
+  resource: 'invoice-4821',           // what it acts on: kept in the log and searchable
+  idempotencyKey: 'invoice-4821',     // sending it again spends nothing more
+})
+check.budgetRemaining        // '487.5'
+check.actionCallsRemaining   // 19
+check.authorizationSeq       // what void() takes
+
+// The payment failed: give the budget and the call back (full-access key only).
+await fipsign.mandate.void(mandate.id, { idempotencyKey: 'invoice-4821' })
+
+// An agent was compromised, or somebody left: end all their mandates at once.
+await fipsign.mandate.revokeAll({ agentId: 'payer' }, { reason: 'key leaked' })    // or { issuedBy }
+```
+
+Without `decimals` amounts are integers (`budgetTotal: 100`, cost `1`). `narrow()` only ever lowers: `narrow(id, ['pay'])` or `narrow(id, { budgetTotal: '100', limits: { pay: { maxPerCall: '10' } } })`. `list()` and `listAll()` take `agentId` and `issuedBy`. A mandate whose time is over reads as `status: 'expired'`.
+
+**Changed in 0.27.0.** `budgetTotal: 0` is now a budget of nothing (use `null` for no limit), `budgetRemaining` is `null` when there is no limit, and in TypeScript the amounts are typed `number | string | null`.
+
 ## When mandate.verify() says no
 
 `mandate.verify()` never throws either. When `result` is `'denied'`, `failure` says whether FIPSign decided or the answer never arrived:
@@ -110,26 +144,24 @@ Whoever verifies this way does not learn about revoked tokens, and after an emer
 | `failure` | Meaning | Anything consumed? | What to do |
 |---|---|---|---|
 | `'rejected'` | FIPSign refused the call; `reason` says why (scope, budget, expired, revoked, suspended, agent signature, ...) | No | Do not act |
-| `'rate_limited'` | Too many requests in the current minute | No | Wait `retryAfter` seconds and try again |
+| `'rate_limited'` | Too many requests in the current minute, for the API key or for this mandate | No | Wait `retryAfter` seconds and try again |
 | `'quota_exhausted'` | Free tokens and packs used up | No | Buy a pack from the dashboard |
-| `'unavailable'` | FIPSign answered but could not check the call (for example, an invalid API key) | No | Do not act; fix the cause |
-| `'outcome_unknown'` | No usable answer (timeout, network, server error). The call may have been granted and charged | Maybe | Do not act on it and do not repeat it blindly (below) |
+| `'unavailable'` | FIPSign answered but could not check the call (an invalid API key, or `code: 'idempotency_in_progress'`) | No | Do not act; fix the cause, or try again in a moment |
+| `'outcome_unknown'` | No usable answer (timeout, network, server error). The call may have been granted and charged | Maybe | Do not act on it; repeat it with the same `idempotencyKey` (below) |
 
 ```typescript
-const check = await fipsign.mandate.verify(token, 'send_email', 1, { agentSignature })
+const call = () => fipsign.mandate.verify(token, 'send_email', 1, { idempotencyKey: `email-${message.id}` })
+
+let check = await call()
+if (check.failure === 'outcome_unknown') check = await call()   // same key: applied once, whatever happened before
 if (check.result === 'granted') return sendEmail()
-if (check.failure === 'outcome_unknown') {
-  // With an agentSignature: send the SAME call again while the signature is still valid.
-  //   granted = it is applied now, once; agent_signature_replayed = it was applied the first time (do the action).
-  // Without one: compare budgetConsumed of mandate.get(id) with the value you had before the call.
-}
 ```
 
-The SDK never repeats a call by itself: FIPSign does not recognise a repeated request. Details: Mandate 02c in the [guide](https://fipsign.dev/guide).
+With `agentSignature`, repeat it with the same signature while it has not expired, or sign the same call again: the key is what identifies the operation. The SDK never repeats a call by itself.
 
 ## Prove what an agent was allowed to do
 
-FIPSign keeps a log of everything that happens to a mandate (emitted, each call it granted or denied, narrowed, suspended, resumed, revoked) and signs it. Pass your own id as `correlationId` (a ticket, a request id) to find an event later, and ask for a **receipt** on the calls you may have to prove:
+FIPSign keeps a log of everything that happens to a mandate (emitted, each call it granted, denied or gave back, narrowed, suspended, resumed, revoked) and signs it. Pass your own id as `correlationId` (a ticket, a request id) to find an event later, and ask for a **receipt** on the calls you may have to prove:
 
 ```typescript
 const { mandate, receipt } = await fipsign.mandate.emit({ /* ... */, correlationId: 'ticket-4821' })
@@ -164,7 +196,7 @@ Read the log, one mandate or the whole project:
 
 ```typescript
 for await (const e of fipsign.mandate.eventsAll(mandate.id)) console.log(e.seq, e.type, JSON.parse(e.body))
-const { events } = await fipsign.mandate.queryEvents({ correlationId: 'ticket-4821' })       // also: type, action, keyId, traceId, from, to
+const { events } = await fipsign.mandate.queryEvents({ correlationId: 'ticket-4821' })       // also: type, action, resource, keyId, traceId, from, to
 for await (const e of fipsign.mandate.queryEventsAll({ type: 'verify_denied' })) console.log(e.mandateId, e.at)
 ```
 
@@ -183,6 +215,8 @@ console.log(check.valid, check.complete, check.problems)
 | `valid` | Every event follows the one before it and is what it says it is, and every signature that is in the export verifies. `problems` lists what does not |
 | `complete` | The log starts at event 1 and ends in a checkpoint that seals everything before it. A log that is `valid` but not `complete` has events at its end that only the signed head (or a receipt you hold) protects |
 | `keyTrust` | `'pinned'`: the key was fixed by you (`publicKey` or `pinFingerprint`). `'fipsign'`: you gave neither, so the keys came from FIPSign (`mandate.verifyReceipt()` and `mandate.verifyExport()` only): that detects a log that was altered, but not a key that FIPSign itself replaced |
+
+The receipt of `revokeAll()` is checked the same way, with `verifyMandateRevocation()` or `mandate.verifyRevocation()`.
 
 `verifyMandateReceipt()` and `verifyMandateExport()` never throw and need no API key. A signature proves what FIPSign recorded and when; it does not prove that your service made the request. Events are kept for 365 days.
 
