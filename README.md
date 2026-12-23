@@ -75,6 +75,34 @@ await fipsign.preloadPublicKey() // optional: fetch the keys at startup
 - The project's public keys are renewed every 5 minutes, and never used more than 1 hour after the last successful fetch.
 - After a key rotation, tokens signed with the previous key keep verifying for as long as the server accepts them (1 hour). Learning the new key can take a couple of minutes.
 
+## Tokens as JWTs
+
+`signJwt()` is `sign()` with the token written as a JWT (RFC 7515, with the ML-DSA names of RFC 9964), for software that expects one. It costs the same.
+
+```typescript
+const { token } = await fipsign.signJwt({ sub: 'user_123', aud: 'billing-api' })  // token is a string
+
+await fipsign.verify(token)                  // remote or local, as configured
+await fipsign.revoke(token, 'logged out')
+app.use('/api', fipsign.middleware())        // reads "Authorization: Bearer <token>"
+```
+
+- FIPSign sets `iss`, `jti`, `iat` and `exp`; sending one of them, or `nbf`, is refused.
+- `verify()` does not check `aud`. If you use it, compare `payload.aud` yourself.
+- Mandates are never JWTs.
+
+**Verifying without this SDK.** Publish the project's public keys from the dashboard; anyone can then check its JWTs with a JOSE library that knows ML-DSA (`jose` on Node 24, or `jwcrypto` in Python; `PyJWT` does not yet):
+
+```typescript
+import { createRemoteJWKSet, jwtVerify } from 'jose'
+
+const issuer = 'https://api.fipsign.dev/projects/proj_your_project_id'
+const keys   = createRemoteJWKSet(new URL(`${issuer}/.well-known/jwks.json`))
+const { payload } = await jwtVerify(token, keys, { issuer, audience: 'billing-api' })
+```
+
+Whoever verifies this way does not learn about revoked tokens, and after an emergency rotation accepts the old ones until it refreshes its copy of the keys (`jose` keeps it up to 10 minutes).
+
 ## When mandate.verify() says no
 
 `mandate.verify()` never throws either. When `result` is `'denied'`, `failure` says whether FIPSign decided or the answer never arrived:
