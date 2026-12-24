@@ -134,6 +134,7 @@ export interface UsageResult {
     tokensUsed: number
     fromFree:   number
     fromPack:   number
+    operations: number   // calls of the month that cost tokens
   }[]
   packs: {
     id:              string

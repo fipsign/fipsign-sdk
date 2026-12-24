@@ -435,6 +435,7 @@ async function run() {
     if (typeof r.current.totalRemaining !== 'number') throw new Error('missing current.totalRemaining')
     if (!Array.isArray(r.monthlyHistory))             throw new Error('monthlyHistory is not an array')
     if (r.monthlyHistory.length !== 6)                throw new Error('monthlyHistory has ' + r.monthlyHistory.length + ' entries, expected 6')
+    if (!r.monthlyHistory.every(m => typeof m.operations === 'number')) throw new Error('missing monthlyHistory.operations')
     if (!Array.isArray(r.packs))                      throw new Error('packs is not an array')
     if (!r.developer?.email)                          throw new Error('missing developer.email')
     log('month',          r.current.month)
