@@ -73,7 +73,7 @@ await fipsign.preloadPublicKey() // optional: fetch the keys at startup
 
 - It does **not** check the revocation list. Where a revoked token must be refused at once, use the default (remote) verification.
 - The project's public keys are renewed every 5 minutes, and never used more than 1 hour after the last successful fetch.
-- After a key rotation, tokens signed with the previous key keep verifying for as long as the server accepts them (1 hour). Learning the new key can take a couple of minutes.
+- After a key rotation, tokens signed with the previous key keep verifying for as long as the server accepts them (24 hours). Learning the new key takes 30 seconds at most.
 
 ## Tokens as JWTs
 
