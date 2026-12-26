@@ -958,6 +958,15 @@ export interface MandateRevocationCheck {
   revokedBeforeMs?: number
 }
 
+export interface MandateExportCheckOptions extends MandateKeyOptions {
+  /**
+   * Receipts you kept of this mandate (one, or a list): each is checked like verifyMandateReceipt() does and then compared with
+   * the export. Without them the export is only checked against itself and FIPSign's own signatures, which cannot show a history
+   * that was rewritten and signed again. A receipt that the log does not hold makes the check fail.
+   */
+  receipts?: unknown
+}
+
 export interface MandateReceiptCheckOptions extends MandateKeyOptions {
   /** Fail unless the receipt is for this project / this mandate. */
   expect?: { projectId?: string; mandateId?: string }
@@ -1000,6 +1009,8 @@ export interface MandateExportCheck {
   headChecked:   boolean
   /** The log starts at event 1, ends with a verified checkpoint that seals everything before it, and nothing follows. */
   complete:      boolean
+  /** How many of the `receipts` you passed are good and were found in the log as they say. 0 when you passed none. */
+  receiptsMatched: number
 }
 
 // ─── Middleware types ─────────────────────────────────────────────────────────
@@ -2329,10 +2340,48 @@ async function checkMandateReceipt(
   return { problems, ...(projectId !== undefined ? { projectId } : {}), ...(mandateId !== undefined ? { mandateId } : {}), event }
 }
 
-async function checkMandateExport(pages: unknown, trust: MandateTrust): Promise<MandateExportCheck> {
+// The receipts the caller kept, against the events of the export. A receipt holds the hash of its event, and that hash contains
+// the one of the event before it: if the log holds the same hash at that seq, nothing up to there was changed since the receipt.
+async function compareMandateReceipts(
+  receipts: unknown[],
+  trusted:  Map<string, string>,
+  log:      { projectId: string; mandateId: string; events: MandateEvent[]; bySeq: Map<number, MandateEvent>; allPages: boolean }
+): Promise<{ problems: string[]; notes: string[]; matched: number }> {
+  const problems: string[] = []
+  const notes:    string[] = []
+  let matched = 0
+  const first = log.events[0]
+  const last  = log.events[log.events.length - 1]?.seq ?? 0
+  for (let i = 0; i < receipts.length; i++) {
+    const label = `receipt ${i + 1}`
+    const found = await checkMandateReceipt(receipts[i], trusted, { projectId: log.projectId, mandateId: log.mandateId })
+    if (found.problems.length > 0 || !found.event) {
+      problems.push(...found.problems.map(p => `${label}: ${p}`))
+      continue   // a receipt that does not check out says nothing about the log
+    }
+    const { seq, hash } = found.event
+    if (seq > last) {
+      if (log.allPages) problems.push(`${label} is of event ${seq}, but the log ends at event ${last}: events are missing, or this export was made before the receipt (export again)`)
+      else notes.push(`${label} is of event ${seq}, which is after the pages you passed: not compared`)
+      continue
+    }
+    // The event just before the first one of the export is still named by it, in prevHash.
+    const logged = first && seq === first.seq - 1 ? first.prevHash : log.bySeq.get(seq)?.hash
+    if (logged === undefined) {
+      if (first && seq < first.seq) notes.push(`${label} is of event ${seq}, which is older than this export: not compared`)
+      else problems.push(`${label} is of event ${seq}, which the export does not hold`)
+      continue
+    }
+    if (logged !== hash) problems.push(`${label}: event ${seq} in the log is not the one the receipt is of (the history was changed)`)
+    else matched++
+  }
+  return { problems, notes, matched }
+}
+
+async function checkMandateExport(pages: unknown, trust: MandateTrust, receipts: unknown[]): Promise<MandateExportCheck> {
   const empty = (problems: string[]): MandateExportCheck => ({
     valid: false, problems, notes: [], keyTrust: trust.keyTrust, projectId: '', mandateId: '',
-    events: 0, lastSeq: 0, checkpoints: 0, sealedThrough: 0, headChecked: false, complete: false,
+    events: 0, lastSeq: 0, checkpoints: 0, sealedThrough: 0, headChecked: false, complete: false, receiptsMatched: 0,
   })
   const list = Array.isArray(pages) ? pages : [pages]
   if (list.length === 0 || !list.every(pg => isJsonObject(pg) && Array.isArray(pg.events) && typeof pg.projectId === 'string' && typeof pg.mandateId === 'string')) {
@@ -2411,10 +2460,16 @@ async function checkMandateExport(pages: unknown, trust: MandateTrust): Promise<
   if (head && lastPage.nextAfter === null && head.seq > lastSeq) {
     problems.push(`head: FIPSign holds events up to ${head.seq}, the export ends at ${lastSeq}: events are missing at the end`)
   }
+  // 4. the receipts the caller kept
+  const compared = await compareMandateReceipts(receipts, trust.trusted, { projectId, mandateId, events, bySeq, allPages: lastPage.nextAfter === null })
+  problems.push(...compared.problems)
+  notes.push(...compared.notes)
+
   return {
     valid: problems.length === 0, problems, notes, keyTrust: trust.keyTrust,
     projectId, mandateId, events: events.length, lastSeq, checkpoints, sealedThrough, headChecked,
     complete: events[0]?.seq === 1 && lastIsCheckpoint && sealedThrough === lastSeq - 1 && lastPage.nextAfter === null,
+    receiptsMatched: compared.matched,
   }
 }
 
@@ -2486,11 +2541,11 @@ async function runRevocationCheck(
 }
 
 async function runExportCheck(
-  pages: unknown, options: MandateKeyOptions, fallback: 'strict' | 'fipsign'
+  pages: unknown, options: MandateExportCheckOptions, fallback: 'strict' | 'fipsign'
 ): Promise<MandateExportCheck> {
   const failed = (keyTrust: MandateKeyTrust, problems: string[]): MandateExportCheck => ({
     valid: false, problems, notes: [], keyTrust, projectId: '', mandateId: '',
-    events: 0, lastSeq: 0, checkpoints: 0, sealedThrough: 0, headChecked: false, complete: false,
+    events: 0, lastSeq: 0, checkpoints: 0, sealedThrough: 0, headChecked: false, complete: false, receiptsMatched: 0,
   })
   let keyTrust: MandateKeyTrust = 'pinned'
   try {
@@ -2500,7 +2555,7 @@ async function runExportCheck(
     if (trust.trusted.size === 0) {
       return failed(keyTrust, trust.problems.length > 0 ? trust.problems : ['there is no key to check the export with'])
     }
-    return await checkMandateExport(pages, trust)
+    return await checkMandateExport(pages, trust, toList<unknown>(options.receipts))
   } catch (err) {
     return failed(keyTrust, [`the export could not be checked: ${err instanceof Error ? err.message : 'unknown error'}`])
   }
@@ -2551,15 +2606,18 @@ export function verifyMandateRevocation(receipt: unknown, options: MandateRevoca
  * rotation too) and a key is accepted only if its own fingerprint is the one you pinned. Without either, nothing is trusted and
  * the check fails: mandate.verifyExport() checks against the keys of the export when you give nothing.
  *
+ * Pass the `receipts` you kept: each is compared with the log, and `receiptsMatched` says how many it holds as they say. This is
+ * what shows a history that was rewritten after you got them.
+ *
  * `complete` says whether the log starts at event 1 and ends in a checkpoint that seals everything before it. A log that is
  * `valid` but not `complete` has events at its end that only the signed head (or a receipt you hold) protects.
  *
  * @example
  * const pages = await pqauth.mandate.exportAll(id)
- * const check = await verifyMandateExport(pages, { pinFingerprint: SAVED_FINGERPRINT })
+ * const check = await verifyMandateExport(pages, { pinFingerprint: SAVED_FINGERPRINT, receipts: savedReceipts })
  * if (!check.valid) console.error(check.problems)
  */
-export function verifyMandateExport(pages: unknown, options: MandateKeyOptions = {}): Promise<MandateExportCheck> {
+export function verifyMandateExport(pages: unknown, options: MandateExportCheckOptions = {}): Promise<MandateExportCheck> {
   return runExportCheck(pages, options, 'strict')
 }
 
@@ -3634,7 +3692,7 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
      * when you give neither `publicKey` nor `pinFingerprint`, it checks with the keys the export itself carries and says
      * `keyTrust: 'fipsign'` (see verifyReceipt()). Makes no request.
      */
-    verifyExport: (pages: unknown, options: MandateKeyOptions = {}): Promise<MandateExportCheck> =>
+    verifyExport: (pages: unknown, options: MandateExportCheckOptions = {}): Promise<MandateExportCheck> =>
       runExportCheck(pages, options, 'fipsign'),
   }
   // Follows nextAfter until it is null. The loop is driven by the pagination field, never by the page size.

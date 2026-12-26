@@ -15,6 +15,7 @@
  *   - logs made here with a fresh project key (ML-DSA-44, -65 and -87): checkpoints, signed head, several pages, non-ASCII text,
  *     a history rewritten with a recomputed chain, events missing at the start, in the middle and at the end;
  *   - the key rules: a list of keys that comes from FIPSign is only trusted through a pinned fingerprint;
+ *   - the receipts the caller kept, compared with the export: a history rewritten and signed again shows only there;
  *   - verifyMandateReceipt() and verifyMandateExport() never throw, whatever they are given.
  */
 import { createServer } from 'node:http'
@@ -513,6 +514,59 @@ for (const junk of ['', '   ', '%%%', 5, null, undefined]) {
   check(`publicKeyFingerprint(${JSON.stringify(junk)}) throws PQAuthError INVALID_PUBLIC_KEY`, err instanceof PQAuthError && err.code === 'INVALID_PUBLIC_KEY', String(err))
 }
 
+// ─── 5b. Receipts against the log ────────────────────────────────────────────
+
+section('5b. The receipts the caller kept, compared with the export')
+{
+  const BOTH = [KEY_A.fingerprint, KEY_B.fingerprint]
+  e = await verifyMandateExport(EX2, { pinFingerprint: BOTH, receipts: Object.values(R) })
+  check('every real receipt, from before and after the rotation, is found in the real export', e.valid && e.receiptsMatched === Object.values(R).length, JSON.stringify(e))
+  e = await verifyMandateExport(EX2, { pinFingerprint: BOTH })
+  check('without receipts: nothing changes and receiptsMatched is 0', e.valid && e.receiptsMatched === 0 && e.notes.every(n => !/receipt/.test(n)), JSON.stringify(e))
+  e = await verifyMandateExport(EX1, { publicKey: KEY_A.publicKey, receipts: { success: true, receipt: R.granted } })
+  check('one receipt, given as the whole answer it came in', e.valid && e.receiptsMatched === 1, JSON.stringify(e))
+  e = await verifyMandateExport(EX1, { publicKey: KEY_A.publicKey, receipts: { ...R.granted, signature: R.denied.signature } })
+  check('a receipt that does not check out fails the export check, and is not counted', !e.valid && e.receiptsMatched === 0 && e.problems.some(p => /^receipt 1: the signature does not verify/.test(p)), JSON.stringify(e.problems))
+  e = await verifyMandateExport(EX1, { publicKey: KEY_A.publicKey, receipts: [R.emitted, 'text', null] })
+  check('something that is not a receipt is reported by its place in the list; the good one still counts', !e.valid && e.receiptsMatched === 1 && e.problems.some(p => /^receipt 2: this is not a receipt/.test(p)) && e.problems.some(p => /^receipt 3:/.test(p)), JSON.stringify(e))
+  r = await stubbed([], () => pq.mandate.verifyExport(EX2, { receipts: [R.emitted, R.suspendedAfterRotation] }))
+  check('mandate.verifyExport() takes them too, with no request', r.out?.valid === true && r.out.receiptsMatched === 2 && r.requests.length === 0, JSON.stringify(r.out ?? String(r.err)))
+
+  // A history rewritten by somebody who holds the key: the chain is recomputed and signed again.
+  const P = makeProject(), M = 'mdt_rw'
+  const real      = makeLog(P, M, SPEC)
+  const rewritten = makeLog(P, M, SPEC.map((sp, i) => i === 1 ? { ...sp, fields: { action: 'a', cost: 9 } } : sp))
+  const receiptOf = (events, seq) => ({ ...P.seal('mandate.receipt', M, seq, events[seq - 1].hash, events[seq - 1].at), event: events[seq - 1] })
+  const opts = { publicKey: P.publicKey }
+  e = await verifyMandateExport(pagesOf(P, M, rewritten, 3), opts)
+  check('a rewritten history signed again passes on its own: only a receipt can show it', e.valid && e.complete, JSON.stringify(e))
+  e = await verifyMandateExport(pagesOf(P, M, rewritten, 3), { ...opts, receipts: [receiptOf(real, 3)] })
+  check('...and a receipt of a later event shows it (its hash contains the one of the changed event)', !e.valid && e.receiptsMatched === 0 && e.problems.length === 1 && /event 3 in the log is not the one the receipt is of/.test(e.problems[0]), JSON.stringify(e.problems))
+  e = await verifyMandateExport(pagesOf(P, M, rewritten, 3), { ...opts, receipts: [receiptOf(real, 1)] })
+  check('a receipt from before the change still fits', e.valid && e.receiptsMatched === 1, JSON.stringify(e))
+
+  // The end of the log removed.
+  const short = real.slice(0, 4)
+  e = await verifyMandateExport(pagesOf(P, M, short, 100), { ...opts, receipts: [receiptOf(real, 6)] })
+  check('the log ends before the event of a receipt: not valid', !e.valid && e.problems.some(p => /log ends at event 4: events are missing, or this export was made before the receipt/.test(p)), JSON.stringify(e.problems))
+  e = await verifyMandateExport(pagesOf(P, M, real, 3).slice(0, 1), { ...opts, receipts: [receiptOf(real, 6)] })
+  check('only some of the pages: a later receipt is a note, not a failure', e.valid && e.receiptsMatched === 0 && e.notes.some(n => /receipt 1 is of event 6, which is after the pages you passed/.test(n)), JSON.stringify(e))
+
+  // The start of the log no longer kept (entries are kept 365 days).
+  const late = pagesOf(P, M, real.slice(3), 100)
+  e = await verifyMandateExport(late, { ...opts, receipts: [receiptOf(real, 3)] })
+  check('the event just before the first one is compared through prevHash', e.valid && e.receiptsMatched === 1, JSON.stringify(e))
+  e = await verifyMandateExport(late, { ...opts, receipts: [receiptOf(rewritten, 3)] })
+  check('...and a different one there is a problem', !e.valid && e.problems.some(p => /not the one the receipt is of/.test(p)), JSON.stringify(e.problems))
+  e = await verifyMandateExport(late, { ...opts, receipts: [receiptOf(real, 1)] })
+  check('a receipt older than that is a note: not compared', e.valid && e.receiptsMatched === 0 && e.notes.some(n => /older than this export: not compared/.test(n)), JSON.stringify(e))
+
+  const other = makeLog(P, 'mdt_other', SPEC)
+  const foreign = { ...P.seal('mandate.receipt', 'mdt_other', 1, other[0].hash, other[0].at), event: other[0] }
+  e = await verifyMandateExport(pagesOf(P, M, real, 100), { ...opts, receipts: [foreign] })
+  check('a receipt of another mandate: not valid, says so', !e.valid && e.problems.some(p => /^receipt 1: the receipt is for mandate mdt_other/.test(p)), JSON.stringify(e.problems))
+}
+
 // ─── 6. They never throw ─────────────────────────────────────────────────────
 
 section('6. They never throw')
@@ -521,13 +575,13 @@ const JUNK = [undefined, null, 0, 1, NaN, '', 'text', true, [], [null], {}, { re
   { events: [EV(1)], projectId: 'p', mandateId: 'm', head: 5 }, { events: [{ ...EV(1), body: 7 }], projectId: 'p', mandateId: 'm' }, [[]], [{ events: 'nope' }]]
 let threw = 0, notFalse = 0
 for (const j of JUNK) {
-  for (const o of [undefined, null, {}, { publicKey: KEY_A.publicKey }, { pinFingerprint: KEY_A.fingerprint }, { publicKey: 5 }, { pinFingerprint: [1, 2] }, { keys: 'x' }, { expect: null }]) {
+  for (const o of [undefined, null, {}, { publicKey: KEY_A.publicKey }, { pinFingerprint: KEY_A.fingerprint }, { publicKey: 5 }, { pinFingerprint: [1, 2] }, { keys: 'x' }, { expect: null }, { publicKey: KEY_A.publicKey, receipts: [null, 5, { event: {} }] }]) {
     for (const f of [verifyMandateReceipt, verifyMandateExport, (a, b) => pq.mandate.verifyExport(a, b)]) {
       try { const res = await f(j, o); if (res.valid !== false || !Array.isArray(res.problems) || res.problems.length === 0) notFalse++ } catch { threw++ }
     }
   }
 }
-check(`${JUNK.length * 9 * 3} calls with junk input: none throws, every one answers valid:false with a reason`, threw === 0 && notFalse === 0, `threw ${threw}, not false ${notFalse}`)
+check(`${JUNK.length * 10 * 3} calls with junk input: none throws, every one answers valid:false with a reason`, threw === 0 && notFalse === 0, `threw ${threw}, not false ${notFalse}`)
 
 // ─── 7. The CommonJS build ───────────────────────────────────────────────────
 
