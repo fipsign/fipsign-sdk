@@ -84,16 +84,30 @@ export interface JwtSignResult {
  */
 export type VerifyFailure = 'rejected' | 'rate_limited' | 'quota_exhausted' | 'unavailable'
 
-export interface VerifyResult {
-  valid:   boolean
-  payload: TokenPayload | null
+interface AcceptedToken {
+  valid:   true
+  payload: TokenPayload
+  /** true: checked on your machine (`localVerify`). */
+  local?:  boolean
+  /** verify() never sets it. zes.verify() does when a valid token cannot be compared with the data. */
+  error?:  string
+  failure?:    undefined
+  retryAfter?: undefined
+}
+
+interface RefusedToken {
+  valid:   false
+  payload: null
   error?:  string
   local?:  boolean
-  /** Why `valid` is false. Absent when `valid` is true. See VerifyFailure. */
+  /** Why `valid` is false. See VerifyFailure. */
   failure?:    VerifyFailure
   /** Seconds to wait before trying again. Only present with `failure: 'rate_limited'`. */
   retryAfter?: number
 }
+
+/** Check `valid` first: TypeScript then knows which of the two it is. */
+export type VerifyResult = AcceptedToken | RefusedToken
 
 export interface TokenPayload {
   sub: string
@@ -316,26 +330,39 @@ export interface SignedCrl {
   signature:    string  // base64
 }
 
-export interface VerifyCrlResult {
-  valid:        boolean
-  /**
-   * Unix time (seconds) at which the CA generated and signed the list. Only when `valid`. The signature covers it, so it
-   * cannot be moved forward: how old a list you are willing to accept is up to you (`Date.now() / 1000 - generatedAt`).
-   */
-  generatedAt?: number
-  error?:       string
-}
+export type VerifyCrlResult =
+  | {
+      valid: true
+      /**
+       * Unix time (seconds) at which the CA generated and signed the list. The signature covers it, so it cannot be moved
+       * forward: how old a list you are willing to accept is up to you (`Date.now() / 1000 - generatedAt`).
+       */
+      generatedAt: number
+      error?: undefined
+    }
+  | { valid: false; generatedAt?: undefined; error: string }
 
-export interface VerifyCertResult {
-  valid:  boolean
-  cert?:  PQCert | string  // PQCert para pqcert, string PEM para x509
-  error?: string
-  /** Who the certificate belongs to. Only when `valid`. */
-  certId?:    string
-  subject?:   string
-  publicKey?: string   // base64
-  expiresAt?: number   // Unix seconds
-}
+export type VerifyCertResult =
+  | {
+      valid: true
+      /** A PQCert for a PQCert CA, the PEM string for an X.509 CA. */
+      cert:  PQCert | string
+      /** Who the certificate belongs to. */
+      certId:    string
+      subject:   string
+      publicKey: string   // base64
+      expiresAt: number   // Unix seconds
+      error?: undefined
+    }
+  | {
+      valid: false
+      error: string
+      cert?:      undefined
+      certId?:    undefined
+      subject?:   undefined
+      publicKey?: undefined
+      expiresAt?: undefined
+    }
 
 /** One CA of the project, as ca.getRoot() lists it. */
 export interface CaInfo {
@@ -1057,6 +1084,10 @@ export class PQAuthError extends Error {
 function parseRetryAfter(value: string | null | undefined): number | undefined {
   const text = value?.trim()
   return text !== undefined && /^\d+$/.test(text) ? Number(text) : undefined
+}
+
+function incompleteAnswer(field: string): string {
+  return `The answer says success but has no "${field}": it did not come from FIPSign. Check baseUrl`
 }
 
 // The error for an answer that is not a success: keeps the server's `code` and Retry-After.
@@ -2787,11 +2818,16 @@ export class PQAuth {
     }
   }
 
-  private async request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  // `carries` names what the caller is going to use from the answer. An answer that says success without it did not
+  // come from FIPSign (a wrong baseUrl, something in between): it is an error, not a result.
+  private async request<T>(path: string, options: RequestInit = {}, carries: (keyof T & string)[] = []): Promise<T> {
     const { ok, status, data, retryAfter } =
       await this.send<{ success: boolean; error?: string; code?: unknown } & T>(path, options)
 
     if (!ok || !data?.success) throw apiError(status, data, retryAfter)
+
+    const missing = carries.find((field) => data[field] === undefined || data[field] === null)
+    if (missing !== undefined) throw new PQAuthError(incompleteAnswer(missing), 'API_ERROR', status)
 
     return data
   }
@@ -2851,7 +2887,7 @@ export class PQAuth {
    */
   async sign(options: SignOptions): Promise<SignResult> {
     if (!options.sub) throw new PQAuthError('"sub" is required', 'MISSING_SUB')
-    return this.request<SignResult>('/sign', { method: 'POST', body: JSON.stringify(options) })
+    return this.request<SignResult>('/sign', { method: 'POST', body: JSON.stringify(options) }, ['token', 'meta', 'usage'])
   }
 
   // ── signJwt() ───────────────────────────────────────────────────────────────
@@ -2873,7 +2909,7 @@ export class PQAuth {
    */
   async signJwt(options: SignOptions): Promise<JwtSignResult> {
     if (!options.sub) throw new PQAuthError('"sub" is required', 'MISSING_SUB')
-    return this.request<JwtSignResult>('/sign?format=jwt', { method: 'POST', body: JSON.stringify(options) })
+    return this.request<JwtSignResult>('/sign?format=jwt', { method: 'POST', body: JSON.stringify(options) }, ['token', 'meta', 'usage'])
   }
 
   // ── verify() ────────────────────────────────────────────────────────────────
@@ -2913,11 +2949,14 @@ export class PQAuth {
         method: 'POST',
         body:   JSON.stringify({ token }),
       })
-      if (ok && data?.success) return { valid: true, payload: data.payload as TokenPayload, local: false }
+      // Valid only when the answer says so and brings the token's data: see request().
+      if (ok && data?.success && data.valid === true && isJsonObject(data.payload)) {
+        return { valid: true, payload: data.payload as TokenPayload, local: false }
+      }
       return {
         valid:   false,
         payload: null,
-        error:   data?.error ?? `Request failed with status ${status}`,
+        error:   data?.error ?? (ok && data?.success ? incompleteAnswer('payload') : `Request failed with status ${status}`),
         local:   false,
         ...classifyVerifyFailure(status, data, retryAfter),
       }
@@ -2967,7 +3006,7 @@ export class PQAuth {
     return this.request<RevokeResult>('/revoke', {
       method: 'POST',
       body:   JSON.stringify({ token, reason }),
-    })
+    }, ['message'])
   }
 
   // ── revokeSubject() ─────────────────────────────────────────────────────────
@@ -2993,7 +3032,7 @@ export class PQAuth {
     return this.request<RevokeSubjectResult>('/revoke-subject', {
       method: 'POST',
       body:   JSON.stringify({ sub, reason }),
-    })
+    }, ['revokedAt'])
   }
 
   // ── usage() ─────────────────────────────────────────────────────────────────
@@ -3051,7 +3090,7 @@ export class PQAuth {
       this.request<CaIssueCertResult>('/ca/issue', {
         method: 'POST',
         body:   JSON.stringify(options),
-      }),
+      }, ['certificate', 'meta']),
 
     /**
      * Revoke a certificate immediately. Free — no token cost.
@@ -3060,7 +3099,7 @@ export class PQAuth {
       this.request<CaRevokeCertResult>('/ca/revoke', {
         method: 'POST',
         body:   JSON.stringify({ certId, reason }),
-      }),
+      }, ['revokedAt']),
 
     /**
      * Get a certificate by ID.
@@ -3349,7 +3388,7 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
       this.request<MandateEmitResult>('/mandate', {
         method: 'POST',
         body:   JSON.stringify(options),
-      }),
+      }, ['mandate']),
 
     /**
      * Verify a mandate token and check whether `action` is authorized
@@ -3470,7 +3509,7 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
       return this.request<MandatePatchResult>(`/mandate/${encodeURIComponent(mandateId)}`, {
         method: 'PATCH',
         body:   JSON.stringify({ action: 'narrow', scope, budgetTotal, limits, ...changeFields(options) }),
-      })
+      }, ['status'])
     },
 
     /**
@@ -3494,7 +3533,7 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
           idempotencyKey:   authorization.idempotencyKey,
           ...changeFields(options),
         }),
-      }),
+      }, ['authorizationSeq']),
 
     /**
      * Revoke every mandate of an agent, or emitted by one issuer, up to now: for an agent that was compromised, or a person
@@ -3508,28 +3547,28 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
       this.request<MandateRevokeAllResult>('/mandate/revoke-all', {
         method: 'POST',
         body:   JSON.stringify({ agentId: target.agentId, issuedBy: target.issuedBy, reason: options?.reason, ...changeFields(options) }),
-      }),
+      }, ['revokedAt']),
 
     /** Temporarily pause a mandate. verify() will deny while suspended. */
     suspend: (mandateId: string, options?: MandateChangeOptions): Promise<MandatePatchResult> =>
       this.request<MandatePatchResult>(`/mandate/${encodeURIComponent(mandateId)}`, {
         method: 'PATCH',
         body:   JSON.stringify({ action: 'suspend', ...changeFields(options) }),
-      }),
+      }, ['status']),
 
     /** Reactivate a suspended mandate. */
     resume: (mandateId: string, options?: MandateChangeOptions): Promise<MandatePatchResult> =>
       this.request<MandatePatchResult>(`/mandate/${encodeURIComponent(mandateId)}`, {
         method: 'PATCH',
         body:   JSON.stringify({ action: 'resume', ...changeFields(options) }),
-      }),
+      }, ['status']),
 
     /** Permanently terminate a mandate. Irreversible. */
     revoke: (mandateId: string, options?: MandateChangeOptions): Promise<MandatePatchResult> =>
       this.request<MandatePatchResult>(`/mandate/${encodeURIComponent(mandateId)}`, {
         method: 'PATCH',
         body:   JSON.stringify({ action: 'revoke', ...changeFields(options) }),
-      }),
+      }, ['status']),
 
     /** Get a mandate's current state by id. Free — no token cost. */
     get: (mandateId: string): Promise<MandateGetResult> =>
@@ -3814,7 +3853,7 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
     verify: async (token: PQToken | string, data: unknown, salt?: string): Promise<VerifyResult & { dataMatches: boolean }> => {
       const text   = zesText(data)
       const result = await this.verify(token)
-      if (!result.valid || !result.payload) return { ...result, dataMatches: false }
+      if (!result.valid) return { ...result, dataMatches: false }
 
       let hash: string | undefined
       const algorithm = result.payload.zesAlg

@@ -1,6 +1,6 @@
 {
   "name": "fipsign-sdk",
-  "version": "0.33.0",
+  "version": "0.34.0",
   "description": "Post-quantum signing SDK — ML-DSA-44/65/87 (NIST FIPS 204)",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -39,6 +39,9 @@
   },
   "author": "FIPSign",
   "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
   "devDependencies": {
     "@types/node": "^25.6.2",
     "tsup": "^8.2.4",

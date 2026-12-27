@@ -18,6 +18,8 @@ Post-quantum signing SDK for Node.js and the browser. Signs and verifies any pay
 npm install fipsign-sdk
 ```
 
+Needs Node 20 or newer (or a modern browser).
+
 ---
 
 ## Quick start

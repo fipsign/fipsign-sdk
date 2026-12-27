@@ -57,7 +57,8 @@ reply = () => [409, { success: false, error: 'wait', code: 'idempotency_in_progr
 const waiting = await pq.mandate.verify(TOKEN, 'pay', 2, { idempotencyKey: 'k-1' })
 same('a key still in progress is "unavailable", with its code', [waiting.failure, waiting.code], ['unavailable', 'idempotency_in_progress'])
 
-reply = () => [200, { success: true }]
+// With what the server sends back for each of these changes: the SDK refuses a success without it.
+reply = () => [200, { success: true, status: 'active', authorizationSeq: 3, revokedAt: 1 }]
 await pq.mandate.narrow('mdt_1', ['read'])
 same('narrow with a list of actions', [last().method, last().url, last().body], ['PATCH', '/mandate/mdt_1', { action: 'narrow', scope: ['read'] }])
 await pq.mandate.narrow('mdt_1', { budgetTotal: '5', limits: { pay: { maxPerCall: '1' } } }, { correlationId: 'c' })
