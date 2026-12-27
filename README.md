@@ -22,6 +22,10 @@ Needs Node 20 or newer (or a modern browser).
 
 ---
 
+## Options
+
+`new PQAuth(apiKey)`, or one object: `apiKey`, `baseUrl`, `timeout`, `localVerify`, `projectId`, `checkRevocations`, `maxRevocationAgeSeconds`. Since 0.35.0 an unknown option, or a second argument, is an error (`INVALID_OPTIONS`) instead of being ignored.
+
 ## Quick start
 
 1. Create a free account at [app.fipsign.dev](https://app.fipsign.dev).
@@ -69,11 +73,16 @@ if (!valid) return res.status(503).set('Retry-After', String(retryAfter ?? 5)).e
 With `localVerify: true`, `verify()` checks tokens in memory, without an API call per token:
 
 ```typescript
-const fipsign = new PQAuth({ apiKey: 'pqa_your_api_key', localVerify: true, projectId: 'proj_your_project_id' })
-await fipsign.preloadPublicKey() // optional: fetch the keys at startup
+const fipsign = new PQAuth({
+  apiKey: 'pqa_your_api_key', localVerify: true, projectId: 'proj_your_project_id',
+  checkRevocations: true,  // refuse revoked tokens too
+})
+await fipsign.preloadPublicKey() // optional: fetch the keys (and the revocations) at startup
 ```
 
-- It does **not** check the revocation list. Where a revoked token must be refused at once, use the default (remote) verification.
+- With `checkRevocations: true` (0.35.0), the project's revocation list is fetched and renewed every minute, free. A token revoked with `revoke()` or `revokeSubject()` stops passing within about a minute, and at once on the server that revoked it. If the list cannot be renewed, the last one is used for up to an hour (`maxRevocationAgeSeconds`), and then `verify()` answers `'unavailable'`.
+- Without it, a revoked token keeps passing until it expires.
+- Where a revocation has to count at once on every server, use the default (remote) verification.
 - The project's public keys are renewed every 5 minutes, and never used more than 1 hour after the last successful fetch.
 - After a key rotation, tokens signed with the previous key keep verifying for as long as the server accepts them (24 hours). Learning the new key takes 30 seconds at most.
 
@@ -160,6 +169,17 @@ if (check.result === 'granted') return sendEmail()
 ```
 
 With `agentSignature`, repeat it with the same signature while it has not expired, or sign the same call again: the key is what identifies the operation. The SDK never repeats a call by itself.
+
+### Require the agent's signature
+
+A mandate emitted without `agentPublicKey` is granted to whoever holds it: nothing checks an `agentSignature` sent with it. The service that runs the action can insist on one:
+
+```typescript
+const check = await fipsign.mandate.verify(token, 'pay', 100, { agentSignature, requireAgentSignature: true })
+// A mandate without an agent key: result 'denied', reason 'mandate_has_no_agent_key', nothing spent.
+```
+
+A granted answer also says `agentSignatureVerified`: `true` when the call was signed with the agent's key.
 
 ## Prove what an agent was allowed to do
 
@@ -294,7 +314,7 @@ await fipsign.revokeSubject('user_123', 'password changed')
 ```
 
 - Since 0.26.0. The key needs full access or the "Tokens" permissions.
-- Only `verify()` against the API knows. With `localVerify`, or the published keys of a JWT, those tokens keep passing until they expire.
+- `verify()` against the API knows at once, and so does `localVerify` with `checkRevocations: true` (within about a minute). Without it, or with the published keys of a JWT, those tokens keep passing until they expire.
 - It revokes by the exact `sub`. zes proofs have their own (`zes:…`) and Mandates their own `mandate.revoke()`, so neither is touched.
 - Tokens now carry `_iatms`, the instant they were issued in milliseconds, set by FIPSign.
 

@@ -18,6 +18,18 @@ export interface PQAuthOptions {
   timeout?:     number
   localVerify?: boolean
   projectId?:   string
+  /**
+   * With `localVerify: true`, also refuse the tokens revoked with revoke() and revokeSubject(). The project's revocation
+   * list is fetched from FIPSign and renewed every minute (free, no token cost), so a revocation takes effect within
+   * about a minute, and at once for what this client revokes. Without it, local verification accepts a revoked token
+   * until it expires. It does nothing without `localVerify`: POST /verify always checks.
+   */
+  checkRevocations?: boolean
+  /**
+   * With `checkRevocations`: for how long the list is still used when it cannot be renewed. After that, verify() answers
+   * `failure: 'unavailable'`. From 60; default 3600 (1 hour).
+   */
+  maxRevocationAgeSeconds?: number
 }
 
 export interface SignOptions {
@@ -142,6 +154,8 @@ export interface UsageResult {
     freeLimit:      number
     packRemaining:  number
     totalRemaining: number
+    /** The balance the account is warned at, by email and by the balance.low webhook. Set in the dashboard. */
+    lowBalanceThreshold?: number
   }
   monthlyHistory: {
     month:      string
@@ -584,6 +598,7 @@ export type MandateDenyReason =
   | 'agent_signature_invalid'
   | 'agent_signature_mismatch'
   | 'agent_signature_replayed'
+  | 'mandate_has_no_agent_key'
 
 /**
  * Why mandate.verify() answered `result: 'denied'`. The values of VerifyFailure, plus `'outcome_unknown'`.
@@ -616,6 +631,8 @@ export interface MandateVerifyResult {
   /** Seconds to wait before trying again. Only present with `failure: 'rate_limited'`. */
   retryAfter?:          number
   actionMatched?:       string
+  /** Only when granted. true: the call was signed with the agent's key. false: the mandate has no agent key. */
+  agentSignatureVerified?: boolean
   /** The number of this authorization: what mandate.void() takes to give it back. Only when granted. */
   authorizationSeq?:    number
   /** true: this `idempotencyKey` had already been granted. The same authorization again; nothing was spent now. */
@@ -657,6 +674,12 @@ export interface MandateVerifyResult {
 export interface MandateVerifyOptions {
   /** Required when the mandate was emitted with `agentPublicKey`. Made by signAgentCall(); single use. */
   agentSignature?: PQToken
+  /**
+   * Grant only if the agent proved that it holds the mandate's key. A mandate emitted without `agentPublicKey` asks for
+   * no signature, so nothing sent with it is checked: with this it is denied (`mandate_has_no_agent_key`), and nothing is
+   * spent. For the service that runs the action.
+   */
+  requireAgentSignature?: boolean
   /**
    * What this call acts on (a claim number, a file id): 1 to 256 characters. Written in the audit event and searchable with
    * mandate.queryEvents({ resource }). With `agentSignature`, pass the same `resource` to signAgentCall().
@@ -2736,7 +2759,121 @@ class ProjectKeyCache {
   }
 }
 
+// ─── Revocations, for local verification ─────────────────────────────────────
+
+// What GET /revocations answers, a page at a time.
+interface RevocationPage {
+  asOf:       number   // the server's time in ms: what to ask "since" next time
+  tokens:     { tokenHash: string; expiresAt: number }[]
+  subjects:   { subHash: string; revokedBeforeMs: number; expiresAt: number | null }[]
+  nextCursor: string | null
+}
+
+interface Revocations {
+  tokens:   Map<string, number>                                        // tokenHash → when the token expires (s)
+  subjects: Map<string, { before: number; expiresAt: number | null }>  // subHash → issued up to this (ms) is revoked
+  asOf:     number
+}
+
+const REVOCATIONS_RENEW_MS        = 60_000
+const REVOCATIONS_ASK_GAP_MS      = 10_000   // after a request that failed, while there is a list to work with
+const DEFAULT_MAX_REVOCATION_AGE  = 3_600
+const REVOCATIONS_MAX_PAGES       = 1_000
+
+function isRevocationPage(value: unknown): value is RevocationPage {
+  const page = value as Partial<Record<keyof RevocationPage, unknown>> | null
+  return typeof page?.asOf === 'number' && Array.isArray(page.tokens) && Array.isArray(page.subjects)
+    && (page.nextCursor === null || typeof page.nextCursor === 'string')
+}
+
+// The list of the project. It is asked for in full once, then only for what is new. Entries are only ever added (and
+// dropped once no token they cover can still be alive), so a list is never less strict than the one before it.
+class RevocationCache {
+  private list?:     Revocations
+  private loadedAt   = 0     // when the request that brought the list up to date started
+  private askedAt    = 0
+  private retryAt    = 0     // no new request before this, after one that failed
+  private dueSince   = 0     // a request started before this does not know of something this client revoked
+  private request?:  Promise<Revocations>
+
+  constructor(private readonly load: (since: number | undefined, cursor: string | undefined) => Promise<RevocationPage>) {}
+
+  /** This client revoked something: the list it has does not say so yet. */
+  outdate(): void {
+    this.dueSince = Date.now()
+    this.retryAt  = 0
+  }
+
+  /** The list to check against. Throws when there is none that can be trusted. */
+  async get(maxAgeSeconds: number): Promise<Revocations> {
+    // A request that was already on its way when this client revoked something may not bring it.
+    if (this.request && this.askedAt < this.dueSince) await this.request.catch(() => {})
+    const list = this.list
+    const age  = Date.now() - this.loadedAt
+    if (!list || age > maxAgeSeconds * 1000) return this.ask()
+    const due = age >= REVOCATIONS_RENEW_MS || this.loadedAt < this.dueSince
+    if (!due || Date.now() < this.retryAt) return list
+    return this.ask().catch(() => list)   // still young enough: a renewal that fails keeps it
+  }
+
+  // One request at a time, shared by everyone waiting for it.
+  private ask(): Promise<Revocations> {
+    if (!this.request) {
+      const startedAt = Date.now()
+      this.askedAt = startedAt
+      this.request = this.refresh()
+        .then(list => { this.list = list; this.loadedAt = startedAt; return list })
+        .catch(err => {
+          const wait = err instanceof PQAuthError && err.retryAfter !== undefined ? err.retryAfter * 1000 : 0
+          this.retryAt = Date.now() + Math.max(REVOCATIONS_ASK_GAP_MS, wait)
+          throw err
+        })
+        .finally(() => { this.request = undefined })
+    }
+    return this.request
+  }
+
+  private async refresh(): Promise<Revocations> {
+    const old = this.list
+    // A first list is only used whole; what is added to one already in use can only make it stricter.
+    const list: Revocations = old ?? { tokens: new Map(), subjects: new Map(), asOf: 0 }
+    let cursor: string | undefined
+    let asOf: number | undefined
+    for (let pages = 0; ; pages++) {
+      const page = await this.load(old?.asOf, cursor)
+      asOf ??= page.asOf
+      for (const t of page.tokens) list.tokens.set(t.tokenHash, t.expiresAt)
+      for (const s of page.subjects) {
+        const before = Math.max(s.revokedBeforeMs, list.subjects.get(s.subHash)?.before ?? 0)
+        list.subjects.set(s.subHash, { before, expiresAt: s.expiresAt })
+      }
+      if (page.nextCursor === null) break
+      if (page.nextCursor === cursor || pages >= REVOCATIONS_MAX_PAGES) {
+        throw new PQAuthError('The revocation list does not end', 'NETWORK_ERROR')
+      }
+      cursor = page.nextCursor
+    }
+    list.asOf = asOf
+    const over = Math.floor(Date.now() / 1000) - 60
+    for (const [hash, expiresAt] of list.tokens) if (expiresAt < over) list.tokens.delete(hash)
+    for (const [hash, s] of list.subjects) if (s.expiresAt !== null && s.expiresAt < over) list.subjects.delete(hash)
+    return list
+  }
+}
+
+// The same two checks as POST /verify, on a token whose signature was already found good.
+async function isRevokedBy(list: Revocations, token: PQToken | string, payload: TokenPayload): Promise<boolean> {
+  if (list.tokens.size > 0 && list.tokens.has(await tokenHash(token))) return true
+  if (list.subjects.size === 0 || typeof payload.sub !== 'string') return false
+  const cut = list.subjects.get(await sha256Hex(payload.sub))
+  if (!cut) return false
+  const issuedAt = typeof payload._iatms === 'number' ? payload._iatms : payload.iat * 1000
+  return issuedAt <= cut.before
+}
+
 // ─── PQAuth client ────────────────────────────────────────────────────────────
+
+const OPTION_NAMES = ['apiKey', 'baseUrl', 'timeout', 'localVerify', 'projectId', 'checkRevocations', 'maxRevocationAgeSeconds']
 
 export class PQAuth {
   private readonly apiKey:      string
@@ -2744,10 +2881,32 @@ export class PQAuth {
   private readonly timeout:     number
   private readonly localVerify: boolean
   private readonly projectId?:  string  // ← NUEVO
+  private readonly checkRevocations:  boolean
+  private readonly maxRevocationAge:  number
   private readonly publicKeys = new ProjectKeyCache(() => this.fetchPublicKeys())
+  private readonly revocations = new RevocationCache((since, cursor) => this.fetchRevocations(since, cursor))
   private readonly revocationLists = new Map<string, RevocationListCache>()   // one per CA, by its keyId
 
-  constructor(options: PQAuthOptions | string) {
+  constructor(options: PQAuthOptions | string, ...extra: never[]) {
+    // An option that is not read is worse than an error: a misspelled baseUrl sends the calls to production.
+    if (extra.length > 0) {
+      throw new PQAuthError('new PQAuth() takes one argument: the API key, or one object with all the options: new PQAuth({ apiKey, baseUrl })', 'INVALID_OPTIONS')
+    }
+    const unknown = typeof options === 'object' && options !== null ? Object.keys(options).find(name => !OPTION_NAMES.includes(name)) : undefined
+    if (unknown !== undefined) {
+      throw new PQAuthError(`Unknown option "${unknown}". The options are: ${OPTION_NAMES.join(', ')}`, 'INVALID_OPTIONS')
+    }
+    if (typeof options !== 'string') {
+      const { checkRevocations, maxRevocationAgeSeconds: age } = options
+      if (checkRevocations !== undefined && typeof checkRevocations !== 'boolean') {
+        throw new PQAuthError('"checkRevocations" must be true or false', 'INVALID_OPTIONS')
+      }
+      if (age !== undefined && !(typeof age === 'number' && age >= 60)) {
+        throw new PQAuthError('"maxRevocationAgeSeconds" must be a number of seconds, 60 or more', 'INVALID_OPTIONS')
+      }
+    }
+    this.checkRevocations = typeof options !== 'string' && options.checkRevocations === true
+    this.maxRevocationAge = (typeof options !== 'string' ? options.maxRevocationAgeSeconds : undefined) ?? DEFAULT_MAX_REVOCATION_AGE
     if (typeof options === 'string') {
       this.apiKey      = options
       this.baseUrl     = 'https://api.fipsign.dev'
@@ -2829,6 +2988,21 @@ export class PQAuth {
     const missing = carries.find((field) => data[field] === undefined || data[field] === null)
     if (missing !== undefined) throw new PQAuthError(incompleteAnswer(missing), 'API_ERROR', status)
 
+    return data
+  }
+
+  // ── Private: the project's revocations ─────────────────────────────────────
+
+  private async fetchRevocations(since: number | undefined, cursor: string | undefined): Promise<RevocationPage> {
+    const query = new URLSearchParams()
+    if (since !== undefined) query.set('since', String(since))
+    if (cursor !== undefined) query.set('cursor', cursor)
+    const search = query.toString()
+    const { ok, status, data, retryAfter } = await this.send<unknown>(`/revocations${search ? `?${search}` : ''}`)
+    // An answer that is not the list is not an empty list: whatever it is, nothing was checked.
+    if (!ok || !isRevocationPage(data)) {
+      throw new PQAuthError(`Failed to fetch the revocation list: ${status}`, 'NETWORK_ERROR', status, { retryAfter })
+    }
     return data
   }
 
@@ -2926,8 +3100,8 @@ export class PQAuth {
    * If localVerify: true, verification happens in memory, without an API call per token. The project's public keys are
    * fetched from FIPSign, renewed every 5 minutes and never used more than 1 hour after the last successful fetch.
    * After a key rotation, tokens signed with the previous key keep verifying for as long as the server accepts them.
-   * Local verification does not check the revocation list — use remote verification
-   * for sensitive operations such as payments or admin actions.
+   * Local verification checks the revocation list only with `checkRevocations: true`, and then learns of a revocation
+   * within about a minute. Use remote verification where it has to be at once, such as payments or admin actions.
    *
    * A Mandate token is never a valid session token: verify() rejects it in both modes.
    * Use mandate.verify() for those.
@@ -2980,6 +3154,9 @@ export class PQAuth {
         if (!newer) throw err
         payload = verifyLocally(token, newer, this.projectId!)
       }
+      if (this.checkRevocations && await isRevokedBy(await this.revocations.get(this.maxRevocationAge), token, payload)) {
+        return { valid: false, payload: null, error: 'Token has been revoked', local: true, failure: 'rejected' }
+      }
       return { valid: true, payload, local: true }
     } catch (err) {
       // The keys could not be fetched: nothing was checked.
@@ -3003,10 +3180,15 @@ export class PQAuth {
    * await pqauth.revoke(token, 'user logged out')
    */
   async revoke(token: PQToken | string, reason?: string): Promise<RevokeResult> {
-    return this.request<RevokeResult>('/revoke', {
-      method: 'POST',
-      body:   JSON.stringify({ token, reason }),
-    }, ['message'])
+    try {
+      return await this.request<RevokeResult>('/revoke', {
+        method: 'POST',
+        body:   JSON.stringify({ token, reason }),
+      }, ['message'])
+    } finally {
+      // Also when the answer was lost: it may have been done.
+      this.revocations.outdate()
+    }
   }
 
   // ── revokeSubject() ─────────────────────────────────────────────────────────
@@ -3016,9 +3198,9 @@ export class PQAuth {
    * of every device after a lost phone, a changed password or a closed account. Tokens signed
    * afterwards work as usual. Works for both forms, sign() and signJwt().
    *
-   * verify() against the API rejects the revoked tokens. Whoever verifies on their own machine
-   * (`localVerify`, the published keys of a JWT) does not learn about it and keeps accepting them
-   * until they expire. Mandates have their own: mandate.revoke().
+   * verify() against the API rejects the revoked tokens, and so does local verification with
+   * `checkRevocations: true`. Without it, and with the published keys of a JWT, they keep being
+   * accepted until they expire. Mandates have their own: mandate.revoke().
    *
    * Needs a key with full access or with the "Tokens" permissions.
    *
@@ -3029,10 +3211,14 @@ export class PQAuth {
    */
   async revokeSubject(sub: string, reason?: string): Promise<RevokeSubjectResult> {
     if (!sub) throw new PQAuthError('"sub" is required', 'MISSING_SUB')
-    return this.request<RevokeSubjectResult>('/revoke-subject', {
-      method: 'POST',
-      body:   JSON.stringify({ sub, reason }),
-    }, ['revokedAt'])
+    try {
+      return await this.request<RevokeSubjectResult>('/revoke-subject', {
+        method: 'POST',
+        body:   JSON.stringify({ sub, reason }),
+      }, ['revokedAt'])
+    } finally {
+      this.revocations.outdate()
+    }
   }
 
   // ── usage() ─────────────────────────────────────────────────────────────────
@@ -3433,6 +3619,9 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
           ...(options?.resource !== undefined ? { resource: options.resource } : {}),
           ...(options?.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
           ...(options?.agentSignature ? { agentSignature: options.agentSignature } : {}),
+          // Anything but false goes as it is: a value that is not a boolean is refused, never taken as "not required".
+          ...(options?.requireAgentSignature !== undefined && options.requireAgentSignature !== false
+            ? { requireAgentSignature: options.requireAgentSignature } : {}),
           ...(options?.receipt === true ? { receipt: true } : {}),
           ...(options?.correlationId !== undefined ? { correlationId: options.correlationId } : {}),
         })
@@ -3464,7 +3653,15 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
         // a generic `error` field on failure, which this endpoint doesn't
         // use, so those fields would be lost if we let it throw.
         const data = await res.json() as (MandateVerifyResult & { success?: boolean; error?: string; code?: unknown }) | null
-        if (data?.result === 'granted') return data
+        if (data?.result === 'granted') {
+          if (options?.requireAgentSignature && data.agentSignatureVerified !== true) {
+            return {
+              result: 'denied', failure: 'outcome_unknown',
+              reason: 'Granted without saying that the agent signature was checked: do not act on it. Check baseUrl',
+            }
+          }
+          return data
+        }
         if (data?.result === 'denied')  return { ...data, failure: 'rejected' }
         // Failures that never reach mandate-specific logic (invalid/missing
         // API key, rate limit, malformed body) come back through the
@@ -3946,7 +4143,7 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
   // ── preloadPublicKey() ───────────────────────────────────────────────────────
 
   /**
-   * Preload and cache the server's public key at startup.
+   * Preload and cache the server's public key at startup, and with `checkRevocations` the revocation list too.
    *
    * @example
    * const pqauth = new PQAuth({ apiKey: 'pqa_...', localVerify: true, projectId: 'proj_...' })
@@ -3954,6 +4151,7 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
    */
   async preloadPublicKey(): Promise<void> {
     await this.publicKeys.get()
+    if (this.localVerify && this.checkRevocations) await this.revocations.get(this.maxRevocationAge)
   }
 
   // ── health() ─────────────────────────────────────────────────────────────────
