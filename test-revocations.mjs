@@ -141,10 +141,12 @@ reset()
 pageSize = 2
 const many = [token({ sub: 'p1' }), token({ sub: 'p2' }), token({ sub: 'p3' })]
 for (const m of many) await revoke(m)
-advance(1); revokeSubject('p4'); revokeSubject('p5')
+advance(1)
+const beforeRevoking = Date.now() - 1     // read before revoking: however slow the machine, the token below is older
+revokeSubject('p4'); revokeSubject('p5')
 pq = client()
 check('a list of several pages is read whole', [await outcome(pq, many[2]), asked.length], ['rejected', 3])
-check('...with its subjects', await outcome(pq, token({ sub: 'p5', _iatms: Date.now() - 10 })), 'rejected')
+check('...with its subjects', await outcome(pq, token({ sub: 'p5', _iatms: beforeRevoking })), 'rejected')
 
 reset()
 pq = client()
