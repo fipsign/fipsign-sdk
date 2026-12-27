@@ -5,8 +5,19 @@ import type { PQAuth, PQToken, VerifyResult, VerifyCertResult, VerifyCrlResult }
 
 declare const pq: PQAuth
 declare const token: PQToken
+declare const key: string | undefined
 
 export async function usage() {
+  // A mandate is bound to the agent's key, or says that it is a bearer one
+  const terms = { agentId: 'a', issuedBy: 'b', scope: ['c'], budgetTotal: 1, expiresInSeconds: 60 }
+  await pq.mandate.emit({ ...terms, agentPublicKey: 'base64' })
+  await pq.mandate.emit({ ...terms, bearer: true })
+  await pq.mandate.emit({ ...terms, ...(key ? { agentPublicKey: key } : { bearer: true }) })
+  // @ts-expect-error neither one
+  await pq.mandate.emit(terms)
+  // @ts-expect-error both at once
+  await pq.mandate.emit({ ...terms, agentPublicKey: 'base64', bearer: true })
+
   // Once `valid` is checked, the data is there: no `!`, no `?.`
   const result = await pq.verify(token)
   if (result.valid) result.payload.sub.toUpperCase()

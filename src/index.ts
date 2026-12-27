@@ -516,7 +516,7 @@ export interface Mandate {
   keyRevoked?:      boolean
 }
 
-export interface MandateEmitOptions {
+export interface MandateEmitFields {
   agentId:          string
   issuedBy:         string
   scope:            string[]
@@ -539,18 +539,32 @@ export interface MandateEmitOptions {
    */
   limits?:          MandateLimits
   /**
-   * Optional proof of possession. Base64 ML-DSA public key of the agent (any of the three
-   * variants; generateAgentKeyPair() makes one). When set, every mandate.verify() must also carry an
-   * `agentSignature` made with the matching private key (see signAgentCall()). The private key
-   * never reaches FIPSign. Without it the mandate is a plain bearer token.
-   */
-  agentPublicKey?:  string
-  /**
    * Your own id for this call (a ticket, a request id): 1 to 128 characters, no control characters. It is written inside the
    * audit event, so the receipt covers it, and you can find the event with it (mandate.queryEvents).
    */
   correlationId?:   string
 }
+
+/**
+ * What mandate.emit() takes: the fields above and, of the next two, exactly one. A mandate is bound to the key of its
+ * agent unless a bearer one is asked for.
+ */
+export type MandateEmitOptions = MandateEmitFields & (
+  | {
+      /**
+       * Base64 ML-DSA public key of the agent (any of the three variants; generateAgentKeyPair() makes one). Every
+       * mandate.verify() must then carry an `agentSignature` made with the matching private key (see signAgentCall()).
+       * The private key never reaches FIPSign.
+       */
+      agentPublicKey: string
+      bearer?:        false
+    }
+  | {
+      /** A bearer mandate: anyone holding the token and an API key of the project can use it. */
+      bearer:          true
+      agentPublicKey?: undefined
+    }
+)
 
 export interface MandateEmitResult {
   mandate: {
@@ -3527,10 +3541,12 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
    *   scope:            ['read_tickets', 'send_reply'],
    *   budgetTotal:      100,
    *   expiresInSeconds: 3600,
+   *   agentPublicKey:   agentKeys.publicKey,   // from generateAgentKeyPair(), where the agent lives
    * })
    *
    * @example — check authorization before the agent acts
-   * const check = await pqauth.mandate.verify(mandate.token, 'send_reply', 1)
+   * const agentSignature = await signAgentCall({ mandate: mandate.token, action: 'send_reply', cost: 1, secretKey: agentKeys.secretKey })
+   * const check = await pqauth.mandate.verify(mandate.token, 'send_reply', 1, { agentSignature })
    * if (check.result !== 'granted') return reject(check.reason)
    *
    * @example — narrow, suspend, resume, revoke
@@ -3553,12 +3569,13 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
      * const { mandate } = await pqauth.mandate.emit({
      *   agentId: 'payer', issuedBy: 'finance@acme.com', scope: ['pay'], expiresInSeconds: 3600,
      *   unit: 'USDC', decimals: 6, budgetTotal: '500', limits: { pay: { maxPerCall: '100', maxCalls: 20 } },
+     *   bearer: true,   // whoever holds the token can use it; see agentPublicKey below
      * })
      * await pqauth.mandate.verify(mandate.token, 'pay', '12.5', { resource: 'invoice-4821', idempotencyKey: 'invoice-4821' })
      *
-     * Pass `agentPublicKey` to require proof of possession: the mandate token stops being a
-     * pure bearer credential, and every verify() must carry an `agentSignature` made with the
-     * agent's private key. The agent keeps the private key; only the public key reaches FIPSign.
+     * With `agentPublicKey` the mandate is bound to its agent: every verify() must carry an `agentSignature` made with
+     * the agent's private key. The agent keeps the private key; only the public key reaches FIPSign. A mandate that
+     * anyone holding the token can use has to be asked for with `bearer: true`.
      *
      * @example — mandate with proof of possession
      * // where the agent lives (keep secretKey there). Pass { algorithm: 'ML-DSA-44' | 'ML-DSA-87' } to choose the variant:

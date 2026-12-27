@@ -1026,6 +1026,7 @@ async function run() {
       scope:            ['read_tickets', 'send_reply'],
       budgetTotal:      3,
       expiresInSeconds: 3600,
+      bearer:           true,
     })
     if (!r.mandate.id)                 throw new Error('missing mandate.id')
     if (!r.mandate.token?.payload)     throw new Error('missing mandate.token.payload')
@@ -1565,7 +1566,7 @@ async function run() {
   } catch (err) { fail('middleware() — 401 vs 503', err) }
 
   try {
-    const { mandate } = await pq.mandate.emit({ agentId: 'failure_test', issuedBy: 'test-sdk', scope: ['read'], budgetTotal: 1, expiresInSeconds: 600 })
+    const { mandate } = await pq.mandate.emit({ agentId: 'failure_test', issuedBy: 'test-sdk', scope: ['read'], budgetTotal: 1, expiresInSeconds: 600, bearer: true })
     const m = await pq.verify(mandate.token)
     if (m.valid || m.failure !== 'rejected') throw new Error('a Mandate token on verify() gave failure ' + m.failure)
     pass('verify() — a Mandate token is failure "rejected"')

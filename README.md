@@ -127,6 +127,7 @@ const { mandate } = await fipsign.mandate.emit({
     pay:   { maxPerCall: '100', maxTotal: '400', maxCalls: 20 },
     email: { cost: '0', maxCalls: 50 },   // fixed cost: the caller cannot choose it
   },
+  bearer: true,                       // no agent key: see "Who can use a mandate"
 })
 
 const check = await fipsign.mandate.verify(mandate.token, 'pay', '12.5', {
@@ -170,16 +171,34 @@ if (check.result === 'granted') return sendEmail()
 
 With `agentSignature`, repeat it with the same signature while it has not expired, or sign the same call again: the key is what identifies the operation. The SDK never repeats a call by itself.
 
-### Require the agent's signature
+### Who can use a mandate
 
-A mandate emitted without `agentPublicKey` is granted to whoever holds it: nothing checks an `agentSignature` sent with it. The service that runs the action can insist on one:
+`emit()` takes either the agent's public key or `bearer: true`; with neither, or both, it is refused and nothing is charged.
+
+```typescript
+import { generateAgentKeyPair, signAgentCall } from 'fipsign-sdk'
+
+// Where the agent lives. secretKey never leaves it.
+const { publicKey, secretKey } = await generateAgentKeyPair()
+
+// Where you issue: only this agent can use it.
+const { mandate } = await fipsign.mandate.emit({ /* ... */, agentPublicKey: publicKey })
+
+// The agent signs each call, and the service that runs the action checks it.
+const agentSignature = await signAgentCall({ mandate: mandate.token, action: 'pay', cost: 100, secretKey })
+const check = await fipsign.mandate.verify(mandate.token, 'pay', 100, { agentSignature })
+```
+
+With `bearer: true` there is no key: whoever holds the token and an API key of your project can use it, and an `agentSignature` sent with it is not looked at. A service that must only act for an agent that proved who it is says so, whoever issued the mandate:
 
 ```typescript
 const check = await fipsign.mandate.verify(token, 'pay', 100, { agentSignature, requireAgentSignature: true })
-// A mandate without an agent key: result 'denied', reason 'mandate_has_no_agent_key', nothing spent.
+// A bearer mandate: result 'denied', reason 'mandate_has_no_agent_key', nothing spent.
 ```
 
 A granted answer also says `agentSignatureVerified`: `true` when the call was signed with the agent's key.
+
+**Changed with 0.35.0.** A mandate without `agentPublicKey` has to say `bearer: true`. FIPSign itself requires it, so it applies to code on earlier versions too.
 
 ## Prove what an agent was allowed to do
 
