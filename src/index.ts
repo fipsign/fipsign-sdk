@@ -644,6 +644,14 @@ export interface MandateVerifyResult {
   failure?:             MandateVerifyFailure
   /** Seconds to wait before trying again. Only present with `failure: 'rate_limited'`. */
   retryAfter?:          number
+  /**
+   * Which mandate this was, its agent and who gave the permission, as its signed token says (0.36.0). Present when
+   * FIPSign recognised the token as a mandate of your project: granted, or denied by a check of the mandate. Absent when
+   * it did not (`reason: 'invalid_signature'`) and when there was no answer from it.
+   */
+  mandateId?:           string
+  agentId?:             string
+  issuedBy?:            string
   actionMatched?:       string
   /** Only when granted. true: the call was signed with the agent's key. false: the mandate has no agent key. */
   agentSignatureVerified?: boolean
@@ -3728,8 +3736,8 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
 
     /**
      * The action a verify authorized did not happen (the payment was rejected, the job failed): give back the budget it took
-     * and the call it counted. Once: asking again answers `alreadyVoided: true` and returns nothing more. Needs a full-access
-     * API key, never the agent's. Free; the platform tokens of the verify stay charged.
+     * and the call it counted. Once: asking again answers `alreadyVoided: true` and returns nothing more. Needs a key with the
+     * "Executor" permissions or with full access, never the agent's. Free; the platform tokens of the verify stay charged.
      *
      * Throws a PQAuthError if there is no such authorization (`serverCode: 'authorization_not_found'`).
      *

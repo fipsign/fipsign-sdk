@@ -138,12 +138,16 @@ check.budgetRemaining        // '487.5'
 check.actionCallsRemaining   // 19
 check.authorizationSeq       // what void() takes
 
-// The payment failed: give the budget and the call back (full-access key only).
-await fipsign.mandate.void(mandate.id, { idempotencyKey: 'invoice-4821' })
+check.mandateId              // which mandate this was; also check.agentId and check.issuedBy (0.36.0)
+
+// The payment failed: give the budget and the call back (an "Executor" or full-access key, never the agent's).
+await fipsign.mandate.void(check.mandateId, { idempotencyKey: 'invoice-4821' })
 
 // An agent was compromised, or somebody left: end all their mandates at once.
 await fipsign.mandate.revokeAll({ agentId: 'payer' }, { reason: 'key leaked' })    // or { issuedBy }
 ```
+
+Three keys of the same project, one per job (the permissions are chosen in the dashboard when the key is created): **Full access** for the backend that issues and manages mandates, **Executor** for the service that does what the agent asks (`mandate.verify()`, `mandate.void()`, and the public keys that check receipts), and **Agent** for the agent itself (`mandate.verify()` only).
 
 Without `decimals` amounts are integers (`budgetTotal: 100`, cost `1`). `narrow()` only ever lowers: `narrow(id, ['pay'])` or `narrow(id, { budgetTotal: '100', limits: { pay: { maxPerCall: '10' } } })`. `list()` and `listAll()` take `agentId`, `issuedBy` and `status` (`'active'`, `'suspended'`, `'revoked'` or `'expired'`): `listAll({ status: 'active' })` is what your agents can do right now. A mandate whose time is over reads as `status: 'expired'`.
 

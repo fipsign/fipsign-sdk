@@ -43,6 +43,10 @@ const granted = await pq.mandate.verify(TOKEN, 'pay', '12.50', { resource: 'invo
 same('verify sends the decimal cost, resource and idempotencyKey', last().body,
   { token: TOKEN, action: 'pay', cost: '12.50', resource: 'invoice-1', idempotencyKey: 'k-1' })
 same('and gives back replayed, authorizationSeq and budgetRemaining', [granted.replayed, granted.authorizationSeq, granted.budgetRemaining], [true, 3, '7.5'])
+reply = () => [403, { success: false, result: 'denied', reason: 'budget_exhausted', mandateId: 'mdt_1', agentId: 'payer', issuedBy: 'finance@acme.com' }]
+const about = await pq.mandate.verify(TOKEN, 'pay', 2)
+same('and which mandate, agent and issuer it was', [about.mandateId, about.agentId, about.issuedBy], ['mdt_1', 'payer', 'finance@acme.com'])
+reply = () => [200, { success: true, result: 'granted' }]
 await pq.mandate.verify(TOKEN, 'pay', 1)
 same('a verify without them sends what it always sent', last().body, { token: TOKEN, action: 'pay', cost: 1 })
 
