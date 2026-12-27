@@ -368,6 +368,42 @@ if (!valid || !dataMatches) throw new Error('invalid or altered')
 - Objects with `toJSON()` (ORM records, decimal types) are now hashed as what it returns. A token signed over one with an older version may not match any more.
 - **Important:** in 0.21.0 and older, every `ArrayBuffer`, `Blob`, `File`, `Map` and `Set` had the same hash, and every `Date` too. A token signed over such a value does not prove what it was, and it no longer verifies with it. Sign that data again.
 
+## Seal a document (prove years later that it has not changed)
+
+A seal says "this document, exactly so, was sealed by this project at this time". It does not expire and signs nobody in.
+The document never leaves your machine: only its SHA-512 is sent. Sealing costs tokens; checking is free and needs no
+account.
+
+```javascript
+import { readFileSync, writeFileSync } from 'node:fs'
+import { PQAuth } from 'fipsign-sdk'
+
+const pq = new PQAuth(process.env.FIPSIGN_API_KEY)   // a full-access key, or a "Seal" key
+
+const document = readFileSync('contract.pdf')
+const { seal } = await pq.seal.create(document, { reference: 'Contract 2027-14' })
+writeFileSync('contract.pdf.seal.json', JSON.stringify(seal))   // keep the two together
+```
+
+Whoever receives the two files checks them:
+
+```javascript
+import { verifySeal } from 'fipsign-sdk'
+
+const check = await verifySeal(JSON.parse(readFileSync('contract.pdf.seal.json', 'utf8')), readFileSync('contract.pdf'))
+if (check.valid)                       console.log('Sealed on', new Date(check.sealedAt * 1000), 'by project', check.projectId)
+else if (check.failure === 'rejected') console.log('Not good:', check.reason)   // document_changed, annulled, not_on_record…
+else                                   console.log('Could not be checked:', check.error)
+```
+
+- `pq.seal.list({ document })`, `pq.seal.get(sealId)` and `pq.seal.annul(sealId)` need a full-access key. Annulling cannot be undone.
+- Rotating your keys does not change seals already made.
+- `verifySealOffline(seal, document, { pinFingerprint })` checks without FIPSign, if you know the fingerprint of the
+  project's key (`publicKeyFingerprint()`). It cannot see that a seal was annulled, or that it was made with a stolen
+  signing key: ask FIPSign whenever you can.
+- A seal proves that the document existed, unchanged, on that date and which project sealed it. It does not say which
+  person signed it, and the date comes from FIPSign's clock: it is not a qualified electronic signature or timestamp.
+
 ## Webhooks
 
 FIPSign can tell your server what your own calls don't: an agent was refused, a mandate is running out of budget, a token or an API key was revoked, your balance is low. Add the address of your server in the [dashboard](https://app.fipsign.dev) and verify what arrives with the secret it shows:

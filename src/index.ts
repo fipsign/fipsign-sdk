@@ -2893,6 +2893,184 @@ async function isRevokedBy(list: Revocations, token: PQToken | string, payload: 
   return issuedAt <= cut.before
 }
 
+// ─── Document seals ───────────────────────────────────────────────────────────
+// A seal says "this document, exactly so, was sealed by this project at this time". It does not expire. What is signed is
+// SEAL_DOMAIN + the canonical JSON in `signed`: the SHA-512 of the document, the project, the key and the time.
+
+const SEAL_DOMAIN = 'FIPSIGN-SEAL-v1\n'
+
+/** The seal file: keep it next to the document. */
+export interface FipsignSeal {
+  fipsignSeal: 1
+  /** The signed statement, as JSON text. Do not rewrite it: the signature is over these exact characters. */
+  signed:      string
+  signature:   string
+  algorithm:   'ML-DSA-44' | 'ML-DSA-65' | 'ML-DSA-87'
+  /** The public key that signed it, for checking without FIPSign. */
+  publicKey:   string
+}
+
+/**
+ * What is sealed or checked: the bytes of the document (for a file, `readFileSync(path)`), or its SHA-512 in hex when you
+ * have hashed it yourself (a very large file). A text is not taken, so that a file path is never sealed for the file.
+ */
+export type SealDocument = Uint8Array | ArrayBuffer | { sha512: string }
+
+export interface SealCreateResult {
+  success:        boolean
+  seal:           FipsignSeal
+  sealId:         string
+  sealedAt:       number
+  /** SHA-512 (hex) of the document. */
+  hash:           string
+  keyFingerprint: string
+  reference:      string | null
+  meta:           { projectId: string; tokenCost: number; source: string }
+  usage:          { freeRemaining: number; packRemaining: number; totalRemaining: number; month: string }
+}
+
+/** Why a seal is not good. */
+export type SealInvalidReason = 'document_changed' | 'annulled' | 'not_on_record' | 'bad_signature' | 'untrusted_key' | 'not_a_seal'
+
+export interface SealCheck {
+  valid:           boolean
+  reason?:         SealInvalidReason
+  sealId?:         string
+  projectId?:      string
+  /** Unix seconds. */
+  sealedAt?:       number
+  annulledAt?:     number
+  keyFingerprint?: string
+  /** What whoever sealed it wrote about it. Their words, not checked by FIPSign. */
+  reference?:      string | null
+  /** When not valid: 'rejected' the seal was checked and is not good; 'unavailable' or 'rate_limited' it could not be checked. */
+  failure?:        'rejected' | 'rate_limited' | 'unavailable'
+  retryAfter?:     number
+  error?:          string
+}
+
+export interface SealSummary {
+  sealId:         string
+  hash:           string
+  reference:      string | null
+  /** Name of the API key that made it, or 'dashboard'. */
+  sealedBy:       string | null
+  sealedAt:       number
+  annulledAt:     number | null
+  keyFingerprint: string
+}
+
+export interface SealListOptions {
+  /** Only the seals of one document. */
+  document?: SealDocument
+  limit?:    number
+  /** `nextCursor` of the page before. */
+  cursor?:   string
+}
+
+async function sealHash(document: SealDocument): Promise<string> {
+  if (document instanceof Uint8Array || document instanceof ArrayBuffer) {
+    const digest = await crypto.subtle.digest('SHA-512', document as BufferSource)
+    return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
+  }
+  const hash = (document as { sha512?: unknown } | null)?.sha512
+  if (typeof hash === 'string' && /^[0-9a-f]{128}$/i.test(hash)) return hash.toLowerCase()
+  throw new PQAuthError(
+    'Pass the bytes of the document (for a file: readFileSync(path)) or { sha512 } with its SHA-512 in hex',
+    'INVALID_DOCUMENT'
+  )
+}
+
+function isSealFile(seal: unknown): seal is FipsignSeal {
+  const s = seal as Partial<FipsignSeal> | null
+  return !!s && typeof s === 'object' && s.fipsignSeal === 1
+    && typeof s.signed === 'string' && typeof s.signature === 'string' && typeof s.publicKey === 'string'
+}
+
+/**
+ * Asks FIPSign whether this seal is good for this document. No API key and no tokens: whoever receives a document can
+ * check it. Never throws for a seal that is not good or could not be checked: read `valid` and `failure`.
+ *
+ * @example
+ * const check = await verifySeal(JSON.parse(readFileSync('contract.pdf.seal.json', 'utf8')), readFileSync('contract.pdf'))
+ * if (!check.valid) console.log(check.reason ?? check.error)
+ */
+export async function verifySeal(
+  seal: FipsignSeal, document: SealDocument, options: { baseUrl?: string; timeout?: number } = {}
+): Promise<SealCheck> {
+  const hash = await sealHash(document)
+  if (!isSealFile(seal)) return { valid: false, reason: 'not_a_seal', failure: 'rejected' }
+
+  const controller = new AbortController()
+  const timer      = setTimeout(() => controller.abort(), options.timeout ?? 10_000)
+  try {
+    const res = await fetch(`${options.baseUrl ?? 'https://api.fipsign.dev'}/seal/verify`, {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify({ seal, hash }),
+      signal:  controller.signal,
+    })
+    const data = await res.json() as SealCheck & { success?: boolean; error?: string }
+    if (res.ok && data?.success === true && typeof data.valid === 'boolean') {
+      const { success: _success, ...check } = data
+      return check.valid ? check : { ...check, failure: 'rejected' }
+    }
+    if (res.status === 429) {
+      const retryAfter = parseRetryAfter(res.headers?.get?.('Retry-After'))
+      return { valid: false, failure: 'rate_limited', error: data?.error, ...(retryAfter === undefined ? {} : { retryAfter }) }
+    }
+    // 400: what was sent is not a seal FIPSign can read. Anything else: it did not check it.
+    if (res.status === 400) return { valid: false, reason: 'not_a_seal', failure: 'rejected', error: data?.error }
+    return { valid: false, failure: 'unavailable', error: data?.error ?? `Request failed with status ${res.status}` }
+  } catch (err) {
+    return { valid: false, failure: 'unavailable', error: err instanceof Error ? err.message : 'unknown error' }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Checks a seal on your own machine, without asking FIPSign. Give the fingerprint of the project's key
+ * (publicKeyFingerprint()), or several if it has been rotated: without it anyone could make a "seal" with a key of theirs.
+ *
+ * It cannot see what only FIPSign knows: whether the seal was annulled, or whether FIPSign has it on record (which is what
+ * tells a seal made with a stolen signing key apart). Use verifySeal() whenever FIPSign can be reached.
+ */
+export async function verifySealOffline(
+  seal: FipsignSeal, document: SealDocument, options: { pinFingerprint: string | string[] }
+): Promise<SealCheck> {
+  const pins = toList(options?.pinFingerprint).map(pin => String(pin).trim().toLowerCase())
+  if (pins.length === 0 || !pins.every(pin => /^[0-9a-f]{64}$/.test(pin))) {
+    throw new PQAuthError('"pinFingerprint" is required: the 64 hexadecimal characters of publicKeyFingerprint()', 'INVALID_OPTIONS')
+  }
+  const hash = await sealHash(document)
+  const no   = (reason: SealInvalidReason): SealCheck => ({ valid: false, reason, failure: 'rejected' })
+
+  if (!isSealFile(seal)) return no('not_a_seal')
+  let statement: Record<string, unknown>
+  try { statement = JSON.parse(seal.signed) } catch { return no('not_a_seal') }
+  if (!isJsonObject(statement) || statement.v !== 1 || statement.kind !== 'seal' || statement.hashAlg !== 'SHA-512'
+    || typeof statement.hash !== 'string' || typeof statement.sealId !== 'string' || typeof statement.projectId !== 'string'
+    || typeof statement.keyFingerprint !== 'string' || !Number.isSafeInteger(statement.at)) return no('not_a_seal')
+
+  let fingerprint: string
+  try { fingerprint = await publicKeyFingerprint(seal.publicKey) } catch { return no('not_a_seal') }
+  if (!pins.includes(fingerprint) || statement.keyFingerprint !== fingerprint) return no('untrusted_key')
+
+  const variant = { 'ML-DSA-44': ml_dsa44, 'ML-DSA-65': ml_dsa65, 'ML-DSA-87': ml_dsa87 }[seal.algorithm]
+  let signed = false
+  try {
+    signed = !!variant && variant.verify(fromBase64(seal.signature), new TextEncoder().encode(SEAL_DOMAIN + seal.signed), fromBase64(seal.publicKey))
+  } catch { /* not base64, or not the size of a signature or a key of that algorithm */ }
+  if (!signed) return no('bad_signature')
+
+  const about = {
+    sealId: statement.sealId, projectId: statement.projectId, sealedAt: statement.at as number, keyFingerprint: fingerprint,
+    reference: typeof statement.reference === 'string' ? statement.reference : null,
+  }
+  return statement.hash === hash ? { valid: true, ...about } : { valid: false, reason: 'document_changed', failure: 'rejected', ...about }
+}
+
 // ─── PQAuth client ────────────────────────────────────────────────────────────
 
 const OPTION_NAMES = ['apiKey', 'baseUrl', 'timeout', 'localVerify', 'projectId', 'checkRevocations', 'maxRevocationAgeSeconds']
@@ -4094,6 +4272,52 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
       }
       return { ...result, dataMatches: hash !== undefined && result.payload.sub === 'zes:' + hash }
     },
+  }
+
+  // ── seal ────────────────────────────────────────────────────────────────────
+
+  /**
+   * Seals of documents: proof, years later, that a document has not changed since a date. The document never leaves your
+   * machine; only its SHA-512 is sent. Creating one costs tokens, checking one is free.
+   *
+   * @example
+   * const { seal } = await pq.seal.create(readFileSync('contract.pdf'), { reference: 'Contract 2027-14' })
+   * writeFileSync('contract.pdf.seal.json', JSON.stringify(seal))
+   *
+   * const check = await pq.seal.verify(seal, readFileSync('contract.pdf'))
+   */
+  readonly seal = {
+
+    /** Seals a document. Needs a full-access key or a "Seal" key. */
+    create: async (document: SealDocument, options: { reference?: string } = {}): Promise<SealCreateResult> => {
+      const hash = await sealHash(document)
+      return this.request<SealCreateResult>('/seal', {
+        method: 'POST',
+        body:   JSON.stringify({ hash, ...(options.reference !== undefined ? { reference: options.reference } : {}) }),
+      }, ['seal', 'sealId'])
+    },
+
+    /** The same as verifySeal(), against the server of this client. */
+    verify: (seal: FipsignSeal, document: SealDocument): Promise<SealCheck> =>
+      verifySeal(seal, document, { baseUrl: this.baseUrl, timeout: this.timeout }),
+
+    /** The seals of the project, newest first. Needs a full-access key. */
+    list: async (options: SealListOptions = {}): Promise<{ success: boolean; seals: SealSummary[]; nextCursor: string | null }> => {
+      const query = new URLSearchParams()
+      if (options.document !== undefined) query.set('hash', await sealHash(options.document))
+      if (options.limit !== undefined)    query.set('limit', String(options.limit))
+      if (options.cursor !== undefined)   query.set('cursor', options.cursor)
+      const search = query.toString()
+      return this.request(`/seal${search ? `?${search}` : ''}`, {}, ['seals'])
+    },
+
+    /** One seal, with its file again (`seal` is null if it can no longer be given). Needs a full-access key. */
+    get: (sealId: string): Promise<SealSummary & { success: boolean; seal: FipsignSeal | null }> =>
+      this.request(`/seal/${encodeURIComponent(sealId)}`, {}, ['sealId']),
+
+    /** Says that a seal no longer counts. It cannot be undone. Needs a full-access key. */
+    annul: (sealId: string): Promise<{ success: boolean; sealId: string; annulledAt: number }> =>
+      this.request(`/seal/${encodeURIComponent(sealId)}/annul`, { method: 'POST', body: '{}' }, ['annulledAt']),
   }
 
   // ── middleware() ─────────────────────────────────────────────────────────────
