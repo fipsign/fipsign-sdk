@@ -404,6 +404,67 @@ else                                   console.log('Could not be checked:', chec
 - A seal proves that the document existed, unchanged, on that date and which project sealed it. It does not say which
   person signed it, and the date comes from FIPSign's clock: it is not a qualified electronic signature or timestamp.
 
+## Seal many records with one seal
+
+For data that comes in quantity, such as meter readings or log lines: one seal covers the whole batch, at the price of one
+seal, and any single record can still be proved on its own, without showing the others.
+
+```javascript
+import { writeFileSync, readFileSync } from 'node:fs'
+import { PQAuth, batchProof } from 'fipsign-sdk'
+
+const pq = new PQAuth(process.env.FIPSIGN_API_KEY)
+
+// Each record is a text or bytes. Keep them exactly as they are: a single changed character is another record.
+const records = readFileSync('readings-10h.jsonl', 'utf8').split('\n').filter(Boolean)
+const { batch } = await pq.seal.createBatch(records, { reference: 'Readings, 28 December 2026, 10:00' })
+writeFileSync('readings-10h.batch.json', JSON.stringify(batch))   // keep it next to the records
+
+// Months later, somebody disputes one reading
+const proof = await batchProof(batch, records, 41)
+writeFileSync('reading-41.proof.json', JSON.stringify(proof))
+```
+
+Whoever receives the proof file drops it on [fipsign.dev/seal](https://fipsign.dev/seal), or checks it in code:
+
+```javascript
+import { verifyProof } from 'fipsign-sdk'
+
+const check = await verifyProof(JSON.parse(readFileSync('reading-41.proof.json', 'utf8')))
+if (check.valid) console.log(check.record, 'was sealed on', new Date(check.sealedAt * 1000), 'by project', check.projectId)
+```
+
+- The `batch` file carries a secret number that keeps the other records from being guessed. Hand out proofs, not the batch.
+- The proof carries the record, so there is no second file to send.
+- Annulling the seal of a batch annuls all its records.
+- `verifyProofOffline(proof, { pinFingerprint })` checks without FIPSign, with the same limits as `verifySealOffline()`.
+- A batch of 100,000 records takes a few seconds to seal or to prove one of; the proof stays under 10 KB.
+
+## Check an update before installing it
+
+A seal also tells a device that a file it downloaded, such as new firmware, is the one you released. Create a project only
+for your releases, so that no key that lives on your servers or devices can seal software, and seal each version:
+
+```javascript
+await pq.seal.create(readFileSync('gateway-2.4.0.bin'), { reference: 'gateway 2.4.0' })   // the product, then the version
+```
+
+The device knows the ID of your release project, which product it is and when its installed version was sealed, and
+installs only if all of this holds:
+
+```javascript
+import { verifySeal } from 'fipsign-sdk'
+
+const check = await verifySeal(seal, downloadedBytes)
+const install = check.valid                                   // unchanged, and not annulled
+  && check.projectId === RELEASE_PROJECT_ID                   // sealed by you, not by another FIPSign account
+  && check.reference?.startsWith('gateway ') === true         // made for this product, not for another of yours
+  && check.sealedAt > installedSealedAt                       // never back to an older version
+```
+
+Annul the seal of a version you withdraw. A device that cannot reach FIPSign can use `verifySealOffline()` with the
+fingerprint of the release project's key, but then it cannot see that a version was annulled.
+
 ## Webhooks
 
 FIPSign can tell your server what your own calls don't: an agent was refused, a mandate is running out of budget, a token or an API key was revoked, your balance is low. Add the address of your server in the [dashboard](https://app.fipsign.dev) and verify what arrives with the secret it shows:

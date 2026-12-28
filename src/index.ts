@@ -9,6 +9,8 @@
  */
 
 import { ml_dsa44, ml_dsa65, ml_dsa87 } from '@noble/post-quantum/ml-dsa.js'
+import { hmac } from '@noble/hashes/hmac.js'
+import { sha512 } from '@noble/hashes/sha2.js'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -3071,6 +3073,195 @@ export async function verifySealOffline(
   return statement.hash === hash ? { valid: true, ...about } : { valid: false, reason: 'document_changed', failure: 'rejected', ...about }
 }
 
+// ─── Batch seals ──────────────────────────────────────────────────────────────
+// Many records under one seal, each of them provable on its own. The records are the leaves of a Merkle tree, in the
+// shape of RFC 6962 (a node without a pair goes up a level as it is), and what FIPSign seals is a short text with the
+// number of records and the root. Every record is hashed with a salt of its own, made from a secret of the batch: the
+// proof of one record carries hashes of others, and without a salt records that are short and predictable (a meter, a
+// time, a value) could be guessed from them. The Python SDK and fipsign.dev/seal compute the same: change them together.
+
+const BATCH_DOMAIN    = 'FIPSIGN-BATCH-v1\n'
+const MAX_BATCH_COUNT = 2 ** 32
+const MAX_PROOF_PATH  = 32
+
+/** One record of a batch. A text is sealed as it is (UTF-8); for a file, pass its bytes. */
+export type BatchRecord = string | Uint8Array | ArrayBuffer
+
+/** Keep it next to the records, to prove any of them later. `secret` is private: what you hand out is a proof. */
+export interface SealBatch {
+  fipsignBatch: 1
+  secret: string
+  count:  number
+  root:   string
+  seal:   FipsignSeal
+}
+
+/** The proof of one record: it carries the record and the seal, and nothing of the other records. */
+export interface SealProof {
+  fipsignProof:  1
+  /** A text record. A record of bytes is in `recordBase64` instead. */
+  record?:       string
+  recordBase64?: string
+  index:         number
+  count:         number
+  salt:          string
+  path:          string[]
+  seal:          FipsignSeal
+}
+
+export interface SealBatchResult extends SealCreateResult {
+  batch: SealBatch
+}
+
+export interface ProofCheck extends Omit<SealCheck, 'reason'> {
+  /** 'document_changed': the record, or its proof, is not what was sealed. */
+  reason?: SealInvalidReason | 'not_a_proof'
+  /** The record that was proved, its place and how many were sealed with it: only when `valid`. */
+  record?: string | Uint8Array
+  index?:  number
+  count?:  number
+}
+
+const fromHex = (hex: string): Uint8Array =>
+  Uint8Array.from({ length: hex.length / 2 }, (_, i) => parseInt(hex.slice(2 * i, 2 * i + 2), 16))
+
+function recordBytes(record: unknown): Uint8Array {
+  if (record instanceof Uint8Array) return record
+  if (record instanceof ArrayBuffer) return new Uint8Array(record)
+  if (typeof record === 'string') {
+    const bytes = new TextEncoder().encode(record)
+    if (new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes) === record) return bytes
+  }
+  throw new PQAuthError(
+    'A record is a text or bytes. Turn an object into a text once, and keep that exact text', 'INVALID_DOCUMENT'
+  )
+}
+
+function sha512Of(...parts: Uint8Array[]): Uint8Array {
+  const hash = sha512.create()
+  for (const part of parts) hash.update(part)
+  return hash.digest()
+}
+
+// The first byte keeps a record from ever passing for a node of the tree, and a node for a record.
+const leafHash = (salt: Uint8Array, record: Uint8Array) => sha512Of(Uint8Array.of(0), salt, record)
+const nodeHash = (left: Uint8Array, right: Uint8Array) => sha512Of(Uint8Array.of(1), left, right)
+const saltOf   = (secret: Uint8Array, index: number) => hmac(sha512, secret, new TextEncoder().encode(String(index))).slice(0, 32)
+
+// The levels of the tree: the leaves first, the root last.
+function batchTree(records: BatchRecord[], secret: Uint8Array): Uint8Array[][] {
+  let level = Array.from(records, (record, i) => leafHash(saltOf(secret, i), recordBytes(record)))
+  const levels = [level]
+  while (level.length > 1) {
+    const below = level
+    level = Array.from({ length: Math.ceil(below.length / 2) }, (_, i) =>
+      2 * i + 1 < below.length ? nodeHash(below[2 * i], below[2 * i + 1]) : below[2 * i])
+    levels.push(level)
+  }
+  return levels
+}
+
+const batchDocument = (count: number, root: string): Uint8Array =>
+  new TextEncoder().encode(`${BATCH_DOMAIN}count=${count}\nroot=${root}\n`)
+
+function isBatch(batch: unknown): batch is SealBatch {
+  const b = batch as Partial<SealBatch> | null
+  return !!b && typeof b === 'object' && b.fipsignBatch === 1
+    && typeof b.secret === 'string' && /^[0-9a-f]{64}$/.test(b.secret)
+    && typeof b.root === 'string' && /^[0-9a-f]{128}$/.test(b.root)
+    && Number.isSafeInteger(b.count) && (b.count as number) >= 1 && isSealFile(b.seal)
+}
+
+/**
+ * The proof of one record of a batch made with pq.seal.createBatch(). No network and no tokens. `records` are all of
+ * them, in the order they were sealed, exactly as they were.
+ *
+ * @example
+ * const proof = await batchProof(batch, records, 41)
+ * writeFileSync('reading-41.proof.json', JSON.stringify(proof))
+ */
+export async function batchProof(batch: SealBatch, records: BatchRecord[], index: number): Promise<SealProof> {
+  if (!isBatch(batch)) throw new PQAuthError('That is not the "batch" that pq.seal.createBatch() returned', 'INVALID_BATCH')
+  if (!Array.isArray(records) || records.length !== batch.count) {
+    throw new PQAuthError(`This batch has ${batch.count} records: pass all of them, in the order they were sealed`, 'INVALID_BATCH')
+  }
+  if (!Number.isInteger(index) || index < 0 || index >= batch.count) {
+    throw new PQAuthError(`"index" goes from 0 to ${batch.count - 1}`, 'INVALID_OPTIONS')
+  }
+  const secret = fromHex(batch.secret)
+  const levels = batchTree(records, secret)
+  if (toHex(levels[levels.length - 1][0]) !== batch.root) {
+    throw new PQAuthError(
+      'These are not the records that were sealed: the same ones, in the same order, exactly as they were', 'INVALID_BATCH'
+    )
+  }
+
+  const path: string[] = []
+  for (let level = 0, i = index; level < levels.length - 1; level++, i = Math.floor(i / 2)) {
+    const sibling = i % 2 === 0 ? i + 1 : i - 1
+    if (sibling < levels[level].length) path.push(toHex(levels[level][sibling]))
+  }
+  const record = records[index]
+  return {
+    fipsignProof: 1,
+    ...(typeof record === 'string' ? { record } : { recordBase64: toBase64(recordBytes(record)) }),
+    index,
+    count: batch.count,
+    salt:  toHex(saltOf(secret, index)),
+    path,
+    seal:  batch.seal,
+  }
+}
+
+// What a proof claims: its record, and the text that must have been sealed for it to be true. Null when it is not a proof.
+function openProof(proof: unknown) {
+  if (!isJsonObject(proof) || proof.fipsignProof !== 1) return null
+  const { record, recordBase64, index, count, salt, path, seal } = proof as unknown as SealProof
+  if (!Number.isSafeInteger(count) || !Number.isSafeInteger(index) || index < 0 || index >= count || count > MAX_BATCH_COUNT) return null
+  if (typeof salt !== 'string' || !/^[0-9a-f]{64}$/.test(salt)) return null
+  if (!Array.isArray(path) || path.length > MAX_PROOF_PATH) return null
+  if (!path.every(hash => typeof hash === 'string' && /^[0-9a-f]{128}$/.test(hash))) return null
+  if ((record === undefined) === (recordBase64 === undefined)) return null
+  if (record !== undefined ? typeof record !== 'string' : typeof recordBase64 !== 'string') return null
+
+  try {
+    const value = record !== undefined ? record : fromBase64(recordBase64 as string)
+    let hash = leafHash(fromHex(salt), recordBytes(value))
+    let used = 0
+    for (let i = index, width = count; width > 1; i = Math.floor(i / 2), width = Math.ceil(width / 2)) {
+      const sibling = i % 2 === 0 ? i + 1 : i - 1
+      if (sibling >= width) continue                 // no pair on this level: it went up as it is
+      if (used === path.length) return null
+      const other = fromHex(path[used++])
+      hash = i % 2 === 0 ? nodeHash(hash, other) : nodeHash(other, hash)
+    }
+    if (used !== path.length) return null
+    return { record: value, index, count, seal, document: batchDocument(count, toHex(hash)) }
+  } catch {
+    return null                                      // not base64, or not a text
+  }
+}
+
+const withRecord = (check: SealCheck, opened: NonNullable<ReturnType<typeof openProof>>): ProofCheck =>
+  check.valid ? { ...check, record: opened.record, index: opened.index, count: opened.count } : check
+
+/**
+ * Asks FIPSign whether this proof is good: that the record it carries was sealed, and when. No API key and no tokens.
+ * Never throws for a proof that is not good or could not be checked: read `valid` and `failure`.
+ */
+export async function verifyProof(proof: SealProof, options: { baseUrl?: string; timeout?: number } = {}): Promise<ProofCheck> {
+  const opened = openProof(proof)
+  if (!opened) return { valid: false, reason: 'not_a_proof', failure: 'rejected' }
+  return withRecord(await verifySeal(opened.seal, opened.document, options), opened)
+}
+
+/** The same without asking FIPSign, with the limits of verifySealOffline(): read what it cannot see there. */
+export async function verifyProofOffline(proof: SealProof, options: { pinFingerprint: string | string[] }): Promise<ProofCheck> {
+  const opened = openProof(proof)
+  if (!opened) return { valid: false, reason: 'not_a_proof', failure: 'rejected' }
+  return withRecord(await verifySealOffline(opened.seal, opened.document, options), opened)
+}
+
 // ─── PQAuth client ────────────────────────────────────────────────────────────
 
 const OPTION_NAMES = ['apiKey', 'baseUrl', 'timeout', 'localVerify', 'projectId', 'checkRevocations', 'maxRevocationAgeSeconds']
@@ -4300,6 +4491,26 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
     /** The same as verifySeal(), against the server of this client. */
     verify: (seal: FipsignSeal, document: SealDocument): Promise<SealCheck> =>
       verifySeal(seal, document, { baseUrl: this.baseUrl, timeout: this.timeout }),
+
+    /**
+     * Seals many records with one seal, at the price of one. Keep the records as they are and the `batch` that comes
+     * back: with them, batchProof() proves any single record later without showing the others.
+     */
+    createBatch: async (records: BatchRecord[], options: { reference?: string } = {}): Promise<SealBatchResult> => {
+      if (!Array.isArray(records) || records.length === 0) {
+        throw new PQAuthError('Pass the records to seal: a list with at least one', 'INVALID_DOCUMENT')
+      }
+      const secret = crypto.getRandomValues(new Uint8Array(32))
+      const levels = batchTree(records, secret)
+      const count  = records.length
+      const root   = toHex(levels[levels.length - 1][0])
+      const made: SealCreateResult = await this.seal.create(batchDocument(count, root), options)
+      return { ...made, batch: { fipsignBatch: 1, secret: toHex(secret), count, root, seal: made.seal } }
+    },
+
+    /** The same as verifyProof(), against the server of this client. */
+    verifyProof: (proof: SealProof): Promise<ProofCheck> =>
+      verifyProof(proof, { baseUrl: this.baseUrl, timeout: this.timeout }),
 
     /** The seals of the project, newest first. Needs a full-access key. */
     list: async (options: SealListOptions = {}): Promise<{ success: boolean; seals: SealSummary[]; nextCursor: string | null }> => {
