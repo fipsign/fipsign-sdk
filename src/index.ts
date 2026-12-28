@@ -1865,14 +1865,10 @@ export function signChallenge(options: SignChallengeOptions): string {
   } catch {
     throw new PQAuthError('"secretKey" is not valid base64', 'INVALID_SECRET_KEY')
   }
-  // The expanded key is what generateKeyPair() returns; 32 bytes is the seed generate_key_pair() of the Python SDK returns.
-  if (key.length === 32) {
-    const seed = key
-    key = mlDsa.keygen(seed).secretKey
-    seed.fill(0)
-  }
+  // 32 bytes is what generateKeyPair() returns (here and in the Python SDK); the whole key is what it returned until 0.38.0.
+  if (key.length === SEED_BYTES) key = keyFromSeed(mlDsa, key)
   if (key.length !== size) {
-    throw new PQAuthError(`"secretKey" is not an ${algorithm} private key (${key.length} bytes; expected ${size}, or a seed of 32)`, 'INVALID_SECRET_KEY')
+    throw new PQAuthError(`"secretKey" is not an ${algorithm} private key (${key.length} bytes; expected 32)`, 'INVALID_SECRET_KEY')
   }
   try {
     return toBase64(mlDsa.sign(challengeMessage(certId, audience, challenge), key))
@@ -2052,13 +2048,33 @@ async function verifyCrlLocally(input: CaGetCrlResult | SignedCrl, root: PQCert 
 export async function generateKeyPair(options: { algorithm?: CaAlgorithm } = {}): Promise<{ publicKey: string; secretKey: string }> {
   const algorithm = options?.algorithm ?? 'ML-DSA-65'
   if (!isCaAlgorithm(algorithm)) throw new PQAuthError(`A CA certifies ${EXPECTED_ALGORITHMS} keys`, 'UNSUPPORTED_ALGORITHM')
-  const seed = new Uint8Array(32)
+  return newKeyPair(getMlDsa(algorithm))
+}
+
+// ─── Private keys ─────────────────────────────────────────────────────────────
+//
+// A private key is handed out as the 32-byte seed it is made from: the same form the Python SDK uses. The whole ML-DSA key
+// is built from it when it is time to sign. Until 0.38.0 generateKeyPair() and generateAgentKeyPair() handed out the whole
+// ("expanded") key, so both signing functions still take those.
+
+const SEED_BYTES = 32
+
+function newKeyPair(mlDsa: ReturnType<typeof getMlDsa>): { publicKey: string; secretKey: string } {
+  const seed = new Uint8Array(SEED_BYTES)
   crypto.getRandomValues(seed)
-  const keys = getMlDsa(algorithm).keygen(seed)
+  const keys = mlDsa.keygen(seed)
+  const pair = { publicKey: toBase64(keys.publicKey), secretKey: toBase64(seed) }
+  keys.secretKey.fill(0)
   seed.fill(0)
-  return {
-    publicKey: toBase64(keys.publicKey),
-    secretKey: toBase64(keys.secretKey),
+  return pair
+}
+
+// The key to sign with, from its seed. The seed is wiped: the caller only has the result to take care of.
+function keyFromSeed(mlDsa: ReturnType<typeof getMlDsa>, seed: Uint8Array): Uint8Array {
+  try {
+    return mlDsa.keygen(seed).secretKey
+  } finally {
+    seed.fill(0)
   }
 }
 
@@ -2074,9 +2090,12 @@ export interface GenerateAgentKeyPairOptions {
 export interface AgentKeyPair {
   /** Base64 public key. Pass it as `agentPublicKey` to pqauth.mandate.emit(). */
   publicKey: string
-  /** Base64 private key. Keep it on the agent and never send it anywhere. Pass it to signAgentCall(). */
+  /**
+   * Base64 private key: a 32-byte seed. Keep it on the agent and never send it anywhere. Pass it to signAgentCall(),
+   * together with `algorithm`.
+   */
   secretKey: string
-  /** The ML-DSA variant of this key pair. */
+  /** The ML-DSA variant of this key pair. Store it next to secretKey: the seed does not say which one it is. */
   algorithm: MlDsaVariant
 }
 
@@ -2088,26 +2107,17 @@ export interface AgentKeyPair {
  * gets a certificate use generateKeyPair().
  *
  * @example
- * const { publicKey, secretKey } = await generateAgentKeyPair({ algorithm: 'ML-DSA-87' })
+ * const { publicKey, secretKey, algorithm } = await generateAgentKeyPair({ algorithm: 'ML-DSA-87' })
  * const { mandate } = await pqauth.mandate.emit({ ..., agentPublicKey: publicKey })
- * // later, on the agent: signAgentCall({ mandate: mandate.token, action, cost, secretKey })
+ * // later, on the agent: signAgentCall({ mandate: mandate.token, action, cost, secretKey, algorithm })
  */
 export async function generateAgentKeyPair(options: GenerateAgentKeyPairOptions = {}): Promise<AgentKeyPair> {
   const algorithm = options?.algorithm ?? 'ML-DSA-65'
-  const mlDsa     = getMlDsa(algorithm)   // anything else fails with UNSUPPORTED_ALGORITHM
-  const seed = new Uint8Array(32)
-  crypto.getRandomValues(seed)
-  const keys = mlDsa.keygen(seed)
-  seed.fill(0)
-  return {
-    publicKey: toBase64(keys.publicKey),
-    secretKey: toBase64(keys.secretKey),
-    algorithm,
-  }
+  return { ...newKeyPair(getMlDsa(algorithm)), algorithm }   // anything else fails with UNSUPPORTED_ALGORITHM
 }
 
-// Size in bytes of the expanded ML-DSA private key, per variant. The three sizes are different, so the
-// size of a secretKey tells which variant it is.
+// Size in bytes of the expanded ML-DSA private key (the form handed out until 0.38.0), per variant. The three sizes are
+// different, so the size of one tells which variant it is. A seed is 32 bytes for all three.
 const AGENT_SECRET_KEY_VARIANT: Record<number, MlDsaVariant | undefined> = {
   2560: 'ML-DSA-44',
   4032: 'ML-DSA-65',
@@ -2132,11 +2142,15 @@ export interface SignAgentCallOptions {
   cost:              MandateAmount
   /** The `resource` that will be passed to mandate.verify(), when the call names one. */
   resource?:         string
-  /** The agent's base64 private key, as returned by generateAgentKeyPair(). It is never sent anywhere. */
+  /**
+   * The agent's base64 private key, as returned by generateAgentKeyPair() (of this SDK or of the Python SDK). It is never
+   * sent anywhere.
+   */
   secretKey:         string
   /**
-   * ML-DSA variant of the key. Optional: it is detected from the size of the secretKey. If you pass it,
-   * it must match the key, otherwise the call fails with INVALID_SECRET_KEY.
+   * ML-DSA variant of the key: the `algorithm` that came with it. Required with a 32-byte secretKey, which does not say
+   * which variant it is (a wrong one is only seen by the server: agent_signature_invalid). A key made before 0.39.0 tells
+   * its variant by its size; if you pass one that does not match, the call fails with INVALID_SECRET_KEY.
    */
   algorithm?:        MlDsaVariant
   /** Life of the signature in seconds. Default 30. The server rejects anything above its maximum (60). */
@@ -2153,12 +2167,12 @@ export interface SignAgentCallOptions {
  * ONCE (the server remembers it): make a new one for every call. The one exception is repeating a call with its
  * `idempotencyKey`, which takes the same signature while it has not expired.
  *
- * The ML-DSA variant (44, 65 or 87) is detected from the secretKey: you do not have to say it.
+ * Pass the `algorithm` that generateAgentKeyPair() returned with the key.
  *
  * @example
- * const { publicKey, secretKey } = await generateAgentKeyPair()   // once; keep secretKey on the agent
+ * const { publicKey, secretKey, algorithm } = await generateAgentKeyPair()   // once; keep secretKey and algorithm
  * // ...emit the mandate with agentPublicKey: publicKey...
- * const agentSignature = await signAgentCall({ mandate: mandate.token, action: 'send_reply', cost: 1, secretKey })
+ * const agentSignature = await signAgentCall({ mandate: mandate.token, action: 'send_reply', cost: 1, secretKey, algorithm })
  * const check = await pqauth.mandate.verify(mandate.token, 'send_reply', 1, { agentSignature })
  */
 export async function signAgentCall(options: SignAgentCallOptions): Promise<PQToken> {
@@ -2215,23 +2229,33 @@ export async function signAgentCall(options: SignAgentCallOptions): Promise<PQTo
     } catch {
       throw new PQAuthError('"secretKey" is not valid base64', 'INVALID_SECRET_KEY')
     }
-    // The size of an ML-DSA private key tells its variant (2560, 4032 or 4896 bytes).
-    const detected = AGENT_SECRET_KEY_VARIANT[secret.length]
-    if (detected === undefined) {
-      throw new PQAuthError(
-        `"secretKey" is not an ML-DSA private key (${secret.length} bytes; expected 2560, 4032 or 4896). ` +
-        'Use the secretKey returned by generateAgentKeyPair(); a 32-byte seed is not accepted',
-        'INVALID_SECRET_KEY'
-      )
+    let variant: MlDsaVariant
+    if (secret.length === SEED_BYTES) {
+      if (options.algorithm === undefined) {
+        throw new PQAuthError(
+          '"algorithm" is required with this secretKey: pass the algorithm that generateAgentKeyPair() returned with it',
+          'INVALID_ARGUMENT'
+        )
+      }
+      variant = options.algorithm
+      secret  = keyFromSeed(getMlDsa(variant), secret)
+    } else {
+      // A key made before 0.39.0. Its size tells the variant (2560, 4032 or 4896 bytes).
+      const detected = AGENT_SECRET_KEY_VARIANT[secret.length]
+      if (detected === undefined) {
+        throw new PQAuthError(
+          `"secretKey" is not an ML-DSA private key (${secret.length} bytes; expected 32). ` +
+          'Use the secretKey returned by generateAgentKeyPair()',
+          'INVALID_SECRET_KEY'
+        )
+      }
+      if (options.algorithm !== undefined && options.algorithm !== detected) {
+        throw new PQAuthError(`"algorithm" is ${options.algorithm} but the secretKey is an ${detected} key`, 'INVALID_SECRET_KEY')
+      }
+      variant = detected
     }
-    if (options.algorithm !== undefined && options.algorithm !== detected) {
-      throw new PQAuthError(
-        `"algorithm" is ${options.algorithm} but the secretKey is an ${detected} key. Omit "algorithm": it is detected from the key`,
-        'INVALID_SECRET_KEY'
-      )
-    }
-    const signature = getMlDsa(detected).sign(new TextEncoder().encode(payload), secret)
-    return { payload, signature: toBase64(signature), algorithm: detected, issuedAt: now }
+    const signature = getMlDsa(variant).sign(new TextEncoder().encode(payload), secret)
+    return { payload, signature: toBase64(signature), algorithm: variant, issuedAt: now }
   } catch (err) {
     if (err instanceof PQAuthError) throw err
     throw new PQAuthError('"secretKey" is not a valid ML-DSA private key', 'INVALID_SECRET_KEY')

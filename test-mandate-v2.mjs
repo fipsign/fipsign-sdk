@@ -8,8 +8,8 @@
  * (it imports 'fipsign-sdk', which inside this repo is the build in dist/)
  */
 import { createServer } from 'node:http'
-import { PQAuth, PQAuthError, generateAgentKeyPair, signAgentCall, verifyMandateRevocation, publicKeyFingerprint } from 'fipsign-sdk'
-import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
+import { PQAuth, PQAuthError, generateAgentKeyPair, generateKeyPair, signAgentCall, verifyMandateRevocation, publicKeyFingerprint } from 'fipsign-sdk'
+import { ml_dsa44, ml_dsa65, ml_dsa87 } from '@noble/post-quantum/ml-dsa.js'
 
 const GREEN = '\x1b[32m', RED = '\x1b[31m', BOLD = '\x1b[1m', RESET = '\x1b[0m'
 let passed = 0, failed = 0
@@ -97,7 +97,7 @@ same('queryEvents by resource', last().url, '/mandate/events?resource=file+1')
 
 console.log('\n' + BOLD + 'The agent signature' + RESET)
 const agent   = await generateAgentKeyPair()
-const signed  = async (extra) => JSON.parse(Buffer.from((await signAgentCall({ mandate: 'mdt_1', action: 'pay', secretKey: agent.secretKey, ...extra })).payload, 'base64').toString())
+const signed  = async (extra) => JSON.parse(Buffer.from((await signAgentCall({ mandate: 'mdt_1', action: 'pay', secretKey: agent.secretKey, algorithm: agent.algorithm, ...extra })).payload, 'base64').toString())
 const decimal = await signed({ cost: '12.50', resource: ' invoice-1 ' })
 same('covers a decimal cost as written, and the resource', [decimal.cost, decimal.resource], ['12.50', 'invoice-1'])
 const whole = await signed({ cost: 3 })
@@ -106,6 +106,28 @@ for (const bad of [{ cost: -1 }, { cost: 1.5 }, { cost: '-1' }, { cost: '1e3' },
   const error = await signed(bad).then(() => null, e => e)
   check('refuses ' + JSON.stringify(bad), error instanceof PQAuthError && error.code === 'INVALID_ARGUMENT', error)
 }
+
+console.log('\n' + BOLD + 'The private key of an agent' + RESET)
+const bytes = value => Uint8Array.from(Buffer.from(value, 'base64'))
+const call  = { mandate: 'mdt_1', action: 'pay', cost: 1 }
+const code  = options => signAgentCall({ ...call, ...options }).then(() => 'signed', e => e.code)
+// As FIPSign checks it: the signature covers the payload text as it travels.
+const holds = (dsa, signature, publicKey) => dsa.verify(bytes(signature.signature), new TextEncoder().encode(signature.payload), bytes(publicKey))
+check('generateKeyPair() hands out a 32-byte seed too', bytes((await generateKeyPair()).secretKey).length === 32)
+for (const [algorithm, dsa] of [['ML-DSA-44', ml_dsa44], ['ML-DSA-65', ml_dsa65], ['ML-DSA-87', ml_dsa87]]) {
+  const pair  = await generateAgentKeyPair({ algorithm })
+  const keys  = dsa.keygen(bytes(pair.secretKey))
+  check(algorithm + ': the secretKey is the seed of the public key', bytes(pair.secretKey).length === 32 && Buffer.from(keys.publicKey).toString('base64') === pair.publicKey)
+  const fromSeed = await signAgentCall({ ...call, secretKey: pair.secretKey, algorithm })
+  check(algorithm + ': signs from the seed', fromSeed.algorithm === algorithm && holds(dsa, fromSeed, pair.publicKey))
+  const whole = Buffer.from(keys.secretKey).toString('base64')
+  const old   = await signAgentCall({ ...call, secretKey: whole })
+  check(algorithm + ': a key made before 0.39.0 still signs, without saying its variant', old.algorithm === algorithm && holds(dsa, old, pair.publicKey))
+  same(algorithm + ': the seed needs its algorithm', await code({ secretKey: pair.secretKey }), 'INVALID_ARGUMENT')
+}
+const old87 = Buffer.from(ml_dsa87.keygen(new Uint8Array(32)).secretKey).toString('base64')
+same('an old key with another algorithm is refused', await code({ secretKey: old87, algorithm: 'ML-DSA-65' }), 'INVALID_SECRET_KEY')
+same('a key of no known size is refused', await code({ secretKey: Buffer.alloc(48).toString('base64'), algorithm: 'ML-DSA-65' }), 'INVALID_SECRET_KEY')
 
 console.log('\n' + BOLD + 'The receipt of a revocation' + RESET)
 const b64    = u8 => Buffer.from(u8).toString('base64')

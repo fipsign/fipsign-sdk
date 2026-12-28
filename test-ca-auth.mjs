@@ -251,7 +251,7 @@ for (const format of ['pqcert', 'x509']) {
 }
 
 const big = await generateKeyPair({ algorithm: 'ML-DSA-87' })
-check('generateKeyPair(): ML-DSA-87 keys', unb64(big.publicKey).length === 2592 && unb64(big.secretKey).length === 4896)
+check('generateKeyPair(): ML-DSA-87 keys', unb64(big.publicKey).length === 2592 && unb64(big.secretKey).length === 32)
 check('and ML-DSA-65 by default', unb64((await generateKeyPair()).publicKey).length === 1952)
 let badAlgorithm
 try { await generateKeyPair({ algorithm: 'ML-DSA-44' }) } catch (e) { badAlgorithm = e.code }

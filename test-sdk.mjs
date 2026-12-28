@@ -176,7 +176,7 @@ async function run() {
     if (!r.token?.payload)   throw new Error('missing token.payload')
     if (!r.token?.signature) throw new Error('missing token.signature')
     if (!['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87'].includes(r.token.algorithm)) throw new Error('wrong algorithm: ' + r.token.algorithm)
-    if (r.meta.tokenCost !== 1) throw new Error('tokenCost is ' + r.meta.tokenCost + ', expected 1')
+    if (r.meta.tokenCost !== 2) throw new Error('tokenCost is ' + r.meta.tokenCost + ', expected 2')
     if (!['free', 'pack', 'free+pack'].includes(r.meta.source)) throw new Error('unexpected source: ' + r.meta.source)
     if (!r.meta.projectId)  throw new Error('missing meta.projectId')
     if (!r.meta.issuedFor)  throw new Error('missing meta.issuedFor')
@@ -593,9 +593,9 @@ async function run() {
     if (typeof kp.secretKey !== 'string') throw new Error('secretKey must be a string')
     const pkBytes = atob(kp.publicKey)
     if (pkBytes.length === 0) throw new Error('publicKey decoded to empty bytes')
-    // ML-DSA-65: public key = 1952 bytes, secret key = 4032 bytes
+    // ML-DSA-65: public key = 1952 bytes; the secret key is its 32-byte seed
     if (pkBytes.length !== 1952) throw new Error('publicKey is ' + pkBytes.length + ' bytes, expected 1952')
-    if (atob(kp.secretKey).length !== 4032) throw new Error('secretKey is not 4032 bytes')
+    if (atob(kp.secretKey).length !== 32) throw new Error('secretKey is not a 32-byte seed')
     log('publicKey length', String(pkBytes.length) + ' bytes')
     log('secretKey length', String(atob(kp.secretKey).length) + ' bytes')
     devicePublicKey = kp.publicKey
@@ -705,15 +705,15 @@ async function run() {
     await pq.ca.issue({
       subject:          'device-expire-max-test',
       publicKey:        devicePublicKey,
-      expiresInSeconds: 200_000_000,
+      expiresInSeconds: 400_000_000,
     })
-    fail('ca.issue() rejects expiresInSeconds > 5 years', new Error('should have thrown'))
+    fail('ca.issue() rejects expiresInSeconds > 10 years', new Error('should have thrown'))
   } catch (err) {
     if (err instanceof PQAuthError && err.code === 'API_ERROR' && err.status === 400) {
-      log('expiresInSeconds', '200_000_000 → rejected')
-      pass('ca.issue() — throws API_ERROR(400) when expiresInSeconds > 5 years')
+      log('expiresInSeconds', '400_000_000 → rejected')
+      pass('ca.issue() — throws API_ERROR(400) when expiresInSeconds > 10 years')
     } else {
-      fail('ca.issue() rejects expiresInSeconds > 5 years', err)
+      fail('ca.issue() rejects expiresInSeconds > 10 years', err)
     }
   }
 
@@ -1279,7 +1279,7 @@ async function run() {
   let popSignature
   try {
     if (!popId) throw new Error('skipped')
-    popSignature = await signAgentCall({ mandate: popToken, action: 'read_tickets', cost: 1, secretKey: agentKeys.secretKey })
+    popSignature = await signAgentCall({ mandate: popToken, action: 'read_tickets', cost: 1, secretKey: agentKeys.secretKey, algorithm: agentKeys.algorithm })
     const v = await pq.mandate.verify(popToken, 'read_tickets', 1, { agentSignature: popSignature })
     if (v.result !== 'granted') throw new Error('result is "' + v.result + '", expected "granted" (reason: ' + v.reason + ')')
     if (v.budgetRemaining !== 4) throw new Error('budgetRemaining is ' + v.budgetRemaining + ', expected 4')
@@ -1300,7 +1300,7 @@ async function run() {
   // 18.21 a signature made for another cost is a mismatch
   try {
     if (!popId) throw new Error('skipped')
-    const sig = await signAgentCall({ mandate: popId, action: 'read_tickets', cost: 2, secretKey: agentKeys.secretKey })
+    const sig = await signAgentCall({ mandate: popId, action: 'read_tickets', cost: 2, secretKey: agentKeys.secretKey, algorithm: agentKeys.algorithm })
     const v = await pq.mandate.verify(popToken, 'read_tickets', 1, { agentSignature: sig })
     if (v.result !== 'denied') throw new Error('result is "' + v.result + '", expected "denied"')
     if (v.reason !== 'agent_signature_mismatch') throw new Error('reason is "' + v.reason + '", expected "agent_signature_mismatch"')
@@ -1322,8 +1322,8 @@ async function run() {
   try {
     if (!popId) throw new Error('skipped')
     const decode    = t => JSON.parse(new TextDecoder().decode(fromBase64(t.payload)))
-    const fromId    = decode(await signAgentCall({ mandate: popId,    action: ' read_tickets ', cost: 1, secretKey: agentKeys.secretKey }))
-    const fromToken = decode(await signAgentCall({ mandate: popToken, action: 'read_tickets',   cost: 1, secretKey: agentKeys.secretKey }))
+    const fromId    = decode(await signAgentCall({ mandate: popId,    action: ' read_tickets ', cost: 1, secretKey: agentKeys.secretKey, algorithm: agentKeys.algorithm }))
+    const fromToken = decode(await signAgentCall({ mandate: popToken, action: 'read_tickets',   cost: 1, secretKey: agentKeys.secretKey, algorithm: agentKeys.algorithm }))
     if (fromId.sub !== popId || fromToken.sub !== popId) throw new Error('sub is "' + fromId.sub + '" / "' + fromToken.sub + '", expected ' + popId)
     if (fromId.action !== 'read_tickets') throw new Error('the action was not trimmed: "' + fromId.action + '"')
     if (!(fromId.exp > fromId.iat)) throw new Error('exp must be after iat')
@@ -1332,12 +1332,12 @@ async function run() {
       ['cost 1.5',              { cost: 1.5 },                      'INVALID_ARGUMENT'],
       ['blank action',          { action: '   ' },                  'INVALID_ARGUMENT'],
       ['expiresInSeconds 0',    { expiresInSeconds: 0 },            'INVALID_ARGUMENT'],
-      ['wrong algorithm',       { algorithm: 'ML-DSA-44' },         'INVALID_SECRET_KEY'],
+      ['missing algorithm',     { algorithm: undefined },           'INVALID_ARGUMENT'],
       ['secretKey not base64',  { secretKey: 'not base64 !!!' },    'INVALID_SECRET_KEY'],
     ]
     for (const [name, override, code] of bad) {
       let caught = null
-      try { await signAgentCall({ mandate: popId, action: 'read_tickets', cost: 1, secretKey: agentKeys.secretKey, ...override }) } catch (err) { caught = err }
+      try { await signAgentCall({ mandate: popId, action: 'read_tickets', cost: 1, secretKey: agentKeys.secretKey, algorithm: agentKeys.algorithm, ...override }) } catch (err) { caught = err }
       if (!(caught instanceof PQAuthError)) throw new Error(name + ': expected a PQAuthError, got ' + caught)
       if (caught.code !== code) throw new Error(name + ': code is "' + caught.code + '", expected "' + code + '"')
     }
@@ -1369,7 +1369,7 @@ async function run() {
 
   // 18.26 generateAgentKeyPair() — the three variants, their sizes, the default and invalid names (local, free)
   try {
-    const sizes = { 'ML-DSA-44': [1312, 2560], 'ML-DSA-65': [1952, 4032], 'ML-DSA-87': [2592, 4896] }
+    const sizes = { 'ML-DSA-44': [1312, 32], 'ML-DSA-65': [1952, 32], 'ML-DSA-87': [2592, 32] }
     for (const [alg, [pub, sec]] of Object.entries(sizes)) {
       const k = await generateAgentKeyPair({ algorithm: alg })
       if (k.algorithm !== alg) throw new Error(alg + ': the algorithm field is ' + k.algorithm)
@@ -1387,7 +1387,7 @@ async function run() {
     pass('generateAgentKeyPair() — the three variants have the right sizes, 65 is the default and unknown names are rejected')
   } catch (err) { fail('generateAgentKeyPair()', err) }
 
-  // 18.27 Agents with ML-DSA-44 and ML-DSA-87 keys — signAgentCall detects the variant, verify() grants
+  // 18.27 Agents with ML-DSA-44 and ML-DSA-87 keys — signAgentCall signs with their variant, verify() grants
   const variantIds = []
   try {
     for (const alg of ['ML-DSA-44', 'ML-DSA-87']) {
@@ -1401,24 +1401,27 @@ async function run() {
         agentPublicKey:   keys.publicKey,
       })
       variantIds.push(r.mandate.id)
-      const sig = await signAgentCall({ mandate: r.mandate.token, action: 'read_tickets', cost: 1, secretKey: keys.secretKey })
+      const sig = await signAgentCall({ mandate: r.mandate.token, action: 'read_tickets', cost: 1, secretKey: keys.secretKey, algorithm: keys.algorithm })
       if (sig.algorithm !== alg) throw new Error(alg + ': the signature is labelled ' + sig.algorithm)
       const v = await pq.mandate.verify(r.mandate.token, 'read_tickets', 1, { agentSignature: sig })
       if (v.result !== 'granted') throw new Error(alg + ': result is "' + v.result + '", expected "granted" (reason: ' + v.reason + ')')
       log(alg, 'granted, budgetRemaining ' + v.budgetRemaining)
     }
-    pass('mandate with an ML-DSA-44 and an ML-DSA-87 agent — signAgentCall detects the variant and verify() grants')
+    pass('mandate with an ML-DSA-44 and an ML-DSA-87 agent — signAgentCall signs with each and verify() grants')
   } catch (err) { fail('mandate — agent keys of other ML-DSA variants', err) }
   for (const id of variantIds) { try { await pq.mandate.revoke(id) } catch { /* cleanup only */ } }
 
-  // 18.28 signAgentCall() — a wrong algorithm, a 32-byte seed and an unknown name are rejected locally
+  // 18.28 signAgentCall() — what it needs from a key is checked before anything is sent
   try {
-    const k87    = await generateAgentKeyPair({ algorithm: 'ML-DSA-87' })
-    const seed32 = Buffer.from(new Uint8Array(32)).toString('base64')
+    const { ml_dsa87 } = await import('@noble/post-quantum/ml-dsa.js')
+    const k87   = await generateAgentKeyPair({ algorithm: 'ML-DSA-87' })
+    // The form handed out until 0.38.0: the whole key.
+    const whole = Buffer.from(ml_dsa87.keygen(fromBase64(k87.secretKey)).secretKey).toString('base64')
     const cases = [
-      ['algorithm 65 with an 87 key', { secretKey: k87.secretKey, algorithm: 'ML-DSA-65' }, 'INVALID_SECRET_KEY'],
-      ['32-byte seed',                { secretKey: seed32 },                                 'INVALID_SECRET_KEY'],
-      ['unknown algorithm name',      { secretKey: k87.secretKey, algorithm: 'ML-DSA-99' }, 'UNSUPPORTED_ALGORITHM'],
+      ['a seed without algorithm',     { secretKey: k87.secretKey },                        'INVALID_ARGUMENT'],
+      ['an old 87 key with 65',        { secretKey: whole, algorithm: 'ML-DSA-65' },        'INVALID_SECRET_KEY'],
+      ['a key of no known size',       { secretKey: Buffer.alloc(48).toString('base64') },  'INVALID_SECRET_KEY'],
+      ['unknown algorithm name',       { secretKey: k87.secretKey, algorithm: 'ML-DSA-99' }, 'UNSUPPORTED_ALGORITHM'],
     ]
     for (const [name, override, code] of cases) {
       let caught = null
@@ -1426,10 +1429,12 @@ async function run() {
       if (!(caught instanceof PQAuthError)) throw new Error(name + ': expected a PQAuthError, got ' + caught)
       if (caught.code !== code) throw new Error(name + ': code is "' + caught.code + '", expected "' + code + '"')
     }
-    const ok = await signAgentCall({ mandate: 'mdt_local_check', action: 'read_tickets', cost: 1, secretKey: k87.secretKey, algorithm: 'ML-DSA-87' })
-    if (ok.algorithm !== 'ML-DSA-87') throw new Error('a matching algorithm was not accepted: ' + ok.algorithm)
+    for (const [name, secretKey, algorithm] of [['a seed', k87.secretKey, 'ML-DSA-87'], ['an old key', whole, undefined]]) {
+      const ok = await signAgentCall({ mandate: 'mdt_local_check', action: 'read_tickets', cost: 1, secretKey, algorithm })
+      if (ok.algorithm !== 'ML-DSA-87') throw new Error(name + ' was not accepted: ' + ok.algorithm)
+    }
     log('checked', cases.map(c => c[0]).join(', '))
-    pass('signAgentCall() — a wrong algorithm, a 32-byte seed and an unknown name fail locally; a matching algorithm is accepted')
+    pass('signAgentCall() — takes a seed with its algorithm and an old whole key alone, and refuses the rest locally')
   } catch (err) { fail('signAgentCall() — local checks of the key', err) }
 
   // 18.29 The CA only takes ML-DSA-65: a key of another variant is refused with 400 (before anything is issued or charged)
