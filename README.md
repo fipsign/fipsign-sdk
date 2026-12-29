@@ -182,14 +182,14 @@ With `agentSignature`, repeat it with the same signature while it has not expire
 ```typescript
 import { generateAgentKeyPair, signAgentCall } from 'fipsign-sdk'
 
-// Where the agent lives. secretKey never leaves it. Keep algorithm with it.
-const { publicKey, secretKey, algorithm } = await generateAgentKeyPair()
+// Where the agent lives. secretKey never leaves it.
+const { publicKey, secretKey } = await generateAgentKeyPair()
 
 // Where you issue: only this agent can use it.
 const { mandate } = await fipsign.mandate.emit({ /* ... */, agentPublicKey: publicKey })
 
 // The agent signs each call, and the service that runs the action checks it.
-const agentSignature = await signAgentCall({ mandate: mandate.token, action: 'pay', cost: 100, secretKey, algorithm })
+const agentSignature = await signAgentCall({ mandate: mandate.token, action: 'pay', cost: 100, secretKey })
 const check = await fipsign.mandate.verify(mandate.token, 'pay', 100, { agentSignature })
 ```
 
@@ -277,13 +277,9 @@ The receipt of `revokeAll()` is checked the same way, with `verifyMandateRevocat
 
 `generateAgentKeyPair()` and `generateKeyPair()` return the private key as its **32-byte seed** in base64, the same form as the Python SDK: a key made with either SDK signs with either one.
 
-- `signAgentCall()` needs the `algorithm` that came with the key, because a seed does not say which variant it is. With the wrong one the server answers `agent_signature_invalid`.
+- `signAgentCall()` reads the variant from the mandate token. Pass `algorithm` (the one that came with the key) only if you give it the mandate id instead of the token.
 - `signChallenge()` reads the variant from the certificate.
 - To use the key with another ML-DSA library that wants the whole key, derive it from the seed (with `@noble/post-quantum`: `ml_dsa65.keygen(seed).secretKey`).
-
-**Keys made before 0.39.0** are the whole key (2560, 4032 or 4896 bytes). Both functions still sign with them, but the Python SDK cannot load them.
-
-**Changed in 0.39.0:** code that makes a new agent key and calls `signAgentCall()` without `algorithm` now fails with `INVALID_ARGUMENT`.
 
 ## Recognize a device by its certificate
 

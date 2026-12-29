@@ -1279,7 +1279,7 @@ async function run() {
   let popSignature
   try {
     if (!popId) throw new Error('skipped')
-    popSignature = await signAgentCall({ mandate: popToken, action: 'read_tickets', cost: 1, secretKey: agentKeys.secretKey, algorithm: agentKeys.algorithm })
+    popSignature = await signAgentCall({ mandate: popToken, action: 'read_tickets', cost: 1, secretKey: agentKeys.secretKey })
     const v = await pq.mandate.verify(popToken, 'read_tickets', 1, { agentSignature: popSignature })
     if (v.result !== 'granted') throw new Error('result is "' + v.result + '", expected "granted" (reason: ' + v.reason + ')')
     if (v.budgetRemaining !== 4) throw new Error('budgetRemaining is ' + v.budgetRemaining + ', expected 4')
@@ -1401,7 +1401,7 @@ async function run() {
         agentPublicKey:   keys.publicKey,
       })
       variantIds.push(r.mandate.id)
-      const sig = await signAgentCall({ mandate: r.mandate.token, action: 'read_tickets', cost: 1, secretKey: keys.secretKey, algorithm: keys.algorithm })
+      const sig = await signAgentCall({ mandate: r.mandate.token, action: 'read_tickets', cost: 1, secretKey: keys.secretKey })
       if (sig.algorithm !== alg) throw new Error(alg + ': the signature is labelled ' + sig.algorithm)
       const v = await pq.mandate.verify(r.mandate.token, 'read_tickets', 1, { agentSignature: sig })
       if (v.result !== 'granted') throw new Error(alg + ': result is "' + v.result + '", expected "granted" (reason: ' + v.reason + ')')

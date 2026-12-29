@@ -129,6 +129,22 @@ const old87 = Buffer.from(ml_dsa87.keygen(new Uint8Array(32)).secretKey).toStrin
 same('an old key with another algorithm is refused', await code({ secretKey: old87, algorithm: 'ML-DSA-65' }), 'INVALID_SECRET_KEY')
 same('a key of no known size is refused', await code({ secretKey: Buffer.alloc(48).toString('base64'), algorithm: 'ML-DSA-65' }), 'INVALID_SECRET_KEY')
 
+// The mandate token says which variant the key of its agent is.
+const tokenSaying = claims => ({ payload: Buffer.from(JSON.stringify({ sub: 'mdt_1', _mandate: true, ...claims })).toString('base64'), signature: 'AA==', algorithm: 'ML-DSA-65', issuedAt: 1 })
+for (const [algorithm, dsa] of [['ML-DSA-44', ml_dsa44], ['ML-DSA-65', ml_dsa65], ['ML-DSA-87', ml_dsa87]]) {
+  const pair    = await generateAgentKeyPair({ algorithm })
+  const mandate = tokenSaying({ agentKeyAlgorithm: algorithm })
+  const signed_ = await signAgentCall({ ...call, mandate, secretKey: pair.secretKey })
+  check(algorithm + ': signs with the token and the seed alone', signed_.algorithm === algorithm && holds(dsa, signed_, pair.publicKey))
+  same(algorithm + ': repeating the variant of the token is fine', await code({ mandate, secretKey: pair.secretKey, algorithm }), 'signed')
+  const another = algorithm === 'ML-DSA-44' ? 'ML-DSA-65' : 'ML-DSA-44'
+  same(algorithm + ': a variant that is not the one of the token is refused', await code({ mandate, secretKey: pair.secretKey, algorithm: another }), 'INVALID_ARGUMENT')
+}
+const seed87 = (await generateAgentKeyPair({ algorithm: 'ML-DSA-87' })).secretKey
+same('a token that does not say it needs the algorithm', await code({ mandate: tokenSaying({}), secretKey: seed87 }), 'INVALID_ARGUMENT')
+same('and takes it', await code({ mandate: tokenSaying({}), secretKey: seed87, algorithm: 'ML-DSA-87' }), 'signed')
+same('a whole key of another variant than the token is refused', await code({ mandate: tokenSaying({ agentKeyAlgorithm: 'ML-DSA-65' }), secretKey: old87 }), 'INVALID_SECRET_KEY')
+
 console.log('\n' + BOLD + 'The receipt of a revocation' + RESET)
 const b64    = u8 => Buffer.from(u8).toString('base64')
 const project = ml_dsa65.keygen(new Uint8Array(32).fill(7))

@@ -2131,7 +2131,10 @@ const AGENT_SECRET_KEY_VARIANT: Record<number, MlDsaVariant | undefined> = {
 const DEFAULT_AGENT_SIGNATURE_LIFETIME_SECONDS = 30
 
 export interface SignAgentCallOptions {
-  /** The mandate id (`mandate.id`) or the mandate token itself (the id is read from its `sub`). */
+  /**
+   * The mandate token itself (recommended: the id and the variant of the agent's key are read from it), or only its id
+   * (`mandate.id`), in which case `algorithm` is needed.
+   */
   mandate:           string | PQToken
   /** The action being requested: exactly what will be passed to mandate.verify(). */
   action:            string
@@ -2148,9 +2151,9 @@ export interface SignAgentCallOptions {
    */
   secretKey:         string
   /**
-   * ML-DSA variant of the key: the `algorithm` that came with it. Required with a 32-byte secretKey, which does not say
-   * which variant it is (a wrong one is only seen by the server: agent_signature_invalid). A key made before 0.39.0 tells
-   * its variant by its size; if you pass one that does not match, the call fails with INVALID_SECRET_KEY.
+   * ML-DSA variant of the key. Not needed when `mandate` is the token: it says which variant the key of its agent is.
+   * Needed with only the mandate id, or with a mandate issued before its token said it: pass the `algorithm` that
+   * generateAgentKeyPair() returned. One that does not match the mandate fails with INVALID_ARGUMENT.
    */
   algorithm?:        MlDsaVariant
   /** Life of the signature in seconds. Default 30. The server rejects anything above its maximum (60). */
@@ -2167,12 +2170,10 @@ export interface SignAgentCallOptions {
  * ONCE (the server remembers it): make a new one for every call. The one exception is repeating a call with its
  * `idempotencyKey`, which takes the same signature while it has not expired.
  *
- * Pass the `algorithm` that generateAgentKeyPair() returned with the key.
- *
  * @example
- * const { publicKey, secretKey, algorithm } = await generateAgentKeyPair()   // once; keep secretKey and algorithm
+ * const { publicKey, secretKey } = await generateAgentKeyPair()   // once; keep secretKey
  * // ...emit the mandate with agentPublicKey: publicKey...
- * const agentSignature = await signAgentCall({ mandate: mandate.token, action: 'send_reply', cost: 1, secretKey, algorithm })
+ * const agentSignature = await signAgentCall({ mandate: mandate.token, action: 'send_reply', cost: 1, secretKey })
  * const check = await pqauth.mandate.verify(mandate.token, 'send_reply', 1, { agentSignature })
  */
 export async function signAgentCall(options: SignAgentCallOptions): Promise<PQToken> {
@@ -2180,9 +2181,12 @@ export async function signAgentCall(options: SignAgentCallOptions): Promise<PQTo
   const lifetime  = options.expiresInSeconds ?? DEFAULT_AGENT_SIGNATURE_LIFETIME_SECONDS
 
   let mandateId: unknown = mandate
+  let recorded: unknown                     // the variant of the agent's key, when the token says it
   if (typeof mandate === 'object' && mandate !== null) {
     try {
-      mandateId = (JSON.parse(decodePayloadJson(mandate.payload)) as { sub?: unknown }).sub
+      const claims = JSON.parse(decodePayloadJson(mandate.payload)) as { sub?: unknown; agentKeyAlgorithm?: unknown }
+      mandateId = claims.sub
+      recorded  = claims.agentKeyAlgorithm
     } catch {
       throw new PQAuthError('"mandate" is not a valid Mandate token', 'INVALID_ARGUMENT')
     }
@@ -2211,6 +2215,13 @@ export async function signAgentCall(options: SignAgentCallOptions): Promise<PQTo
   }
 
   if (options.algorithm !== undefined) getMlDsa(options.algorithm)   // an unknown name fails with UNSUPPORTED_ALGORITHM
+  if (recorded !== undefined && options.algorithm !== undefined && options.algorithm !== recorded) {
+    throw new PQAuthError(
+      `"algorithm" is ${options.algorithm} but this mandate was issued for an ${String(recorded)} agent key. Leave "algorithm" out`,
+      'INVALID_ARGUMENT'
+    )
+  }
+  const algorithm = options.algorithm ?? (recorded as MlDsaVariant | undefined)
   const now     = Math.floor(Date.now() / 1000)
   const payload = encodePayloadJson(JSON.stringify({
     sub:    mandateId.trim(),
@@ -2231,13 +2242,14 @@ export async function signAgentCall(options: SignAgentCallOptions): Promise<PQTo
     }
     let variant: MlDsaVariant
     if (secret.length === SEED_BYTES) {
-      if (options.algorithm === undefined) {
+      if (algorithm === undefined) {
         throw new PQAuthError(
-          '"algorithm" is required with this secretKey: pass the algorithm that generateAgentKeyPair() returned with it',
+          '"algorithm" is required here: pass the mandate token instead of its id, or the algorithm that ' +
+          'generateAgentKeyPair() returned with the key',
           'INVALID_ARGUMENT'
         )
       }
-      variant = options.algorithm
+      variant = algorithm
       secret  = keyFromSeed(getMlDsa(variant), secret)
     } else {
       // A key made before 0.39.0. Its size tells the variant (2560, 4032 or 4896 bytes).
@@ -2249,8 +2261,8 @@ export async function signAgentCall(options: SignAgentCallOptions): Promise<PQTo
           'INVALID_SECRET_KEY'
         )
       }
-      if (options.algorithm !== undefined && options.algorithm !== detected) {
-        throw new PQAuthError(`"algorithm" is ${options.algorithm} but the secretKey is an ${detected} key`, 'INVALID_SECRET_KEY')
+      if (algorithm !== undefined && algorithm !== detected) {
+        throw new PQAuthError(`The secretKey is an ${detected} key, not an ${algorithm} one`, 'INVALID_SECRET_KEY')
       }
       variant = detected
     }
