@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![NIST FIPS 204](https://img.shields.io/badge/NIST-FIPS%20204-blue)](https://csrc.nist.gov/pubs/fips/204/final)
 
-Post-quantum signing SDK for Node.js and the browser. Signs and verifies any payload using **ML-DSA-65** (NIST FIPS 204) — resistant to Shor's algorithm, standardized by NIST in August 2024.
+Post-quantum signing SDK for Node.js and the browser. Signs and verifies any payload with **ML-DSA** (NIST FIPS 204) — ML-DSA-44, 65 (the default) or 87, chosen per project — resistant to Shor's algorithm, standardized by NIST in August 2024.
 
 **Not just for auth.** Sign users, orders, documents, devices, AI agents, events — any entity that needs a tamper-proof, quantum-resistant signature.
 
@@ -497,9 +497,9 @@ app.post('/webhooks/fipsign', express.raw({ type: 'application/json' }), async (
 - `token.revoked` names a token by `tokenHash`; `await tokenHash(token)` computes it for a token you hold. For `kind: 'subject'`, refuse every token of `data.sub` whose `_iatms` is not later than `data.revokedBeforeMs`.
 - The signature follows [Standard Webhooks](https://www.standardwebhooks.com), so its libraries verify it too.
 
-## Why ML-DSA-65?
+## Why ML-DSA?
 
-JWT with RS256/ES256 and standard OAuth tokens rely on ECDSA or RSA — both breakable by Shor's algorithm on a sufficiently powerful quantum computer. ML-DSA-65 is based on lattice problems (Module-LWE / Module-SIS) with no known quantum speedup. Standardized by NIST in August 2024 as FIPS 204.
+JWT with RS256/ES256 and standard OAuth tokens rely on ECDSA or RSA — both breakable by Shor's algorithm on a sufficiently powerful quantum computer. ML-DSA is based on lattice problems (Module-LWE / Module-SIS) with no known quantum speedup. Standardized by NIST in August 2024 as FIPS 204. Each project chooses its level — ML-DSA-44, 65 (the default) or 87 — trading signature size for security margin.
 
 ---
 
