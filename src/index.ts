@@ -4425,7 +4425,7 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
    * The hash is salted: sign() returns a random `salt` that is not part of the
    * token and is never sent to the API. Store it next to the data and pass it to
    * verify(). Without it, whoever sees the token cannot find the data by trying
-   * guesses (a name, a diagnosis, an amount).
+   * guesses (a name, an ID number, an amount).
    *
    * Uses the standard sign()/verify() under the hood — this is a convenience
    * wrapper, not a different endpoint. Revocation and everything else work
@@ -4433,11 +4433,12 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
    * is no zes.revoke().
    *
    * @example — sign
-   * const { token, salt } = await pqauth.zes.sign({ patient: 'Jane Doe', diagnosis: 'confidential' })
-   * // store token and salt next to the record
+   * const order = { id: 'ord_881', account: '000123456789', amount: '1500' }
+   * const { token, salt } = await pqauth.zes.sign(order)
+   * // send token and salt with the order to whoever has to check it
    *
    * @example — verify
-   * const { valid, dataMatches } = await pqauth.zes.verify(token, originalData, salt)
+   * const { valid, dataMatches } = await pqauth.zes.verify(token, order, salt)
    * if (!valid || !dataMatches) return reject('invalid or tampered')
    */
   readonly zes = {
