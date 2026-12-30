@@ -259,7 +259,7 @@ export interface CaIssueCertOptions {
 }
 
 export interface CaIssueCertResult {
-  certificate: PQCert | string  // PQCert para formato pqcert, string PEM para formato x509
+  certificate: PQCert | string  // PQCert for the pqcert format, PEM string for x509
   meta: {
     certId:    string
     caId:      string
@@ -286,7 +286,7 @@ export interface CaIssueCertResult {
 export interface CaRevokeCertResult {
   certId:    string
   revokedAt: number
-  reason:    string | null | undefined  // null si no se proveyó razón, undefined para CAs PQCert
+  reason:    string | null | undefined  // null when no reason was given, undefined for PQCert CAs
   format?:   string  // 'x509' — present for x509 CAs only
   usage: {
     freeRemaining:  number
@@ -305,7 +305,7 @@ export interface CaCertStatus {
 }
 
 export interface CaGetCertResult {
-  certificate: PQCert | string  // PQCert para formato pqcert, string PEM para formato x509
+  certificate: PQCert | string  // PQCert for the pqcert format, PEM string for x509
   status:      CaCertStatus
   meta?: {     // x509 only: additional certificate metadata
     certId:    string
@@ -1525,8 +1525,8 @@ function verifyLocally(
 
 // ─── Local certificate verification ──────────────────────────────────────────
 
-// Canonicaliza un objeto para firma — ordena keys recursivamente y serializa a JSON.
-// Debe ser idéntico al canonicalizeJson del backend (ca.ts / ca-x509.ts / utils.ts).
+// Canonical form of an object for signing: keys sorted recursively, then JSON.
+// Must produce the same bytes as the FIPSign service.
 function canonicalizeForSigning(obj: unknown): string {
   function sortedKeys(o: unknown): unknown {
     if (Array.isArray(o)) return o.map(sortedKeys)
@@ -3756,7 +3756,7 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
     caId:        (data.caId        as string) ?? '',
     subject:     (data.subject     as string) ?? '',
     crl:         (data.crl         ?? []) as CrlEntry[],
-    generatedAt: (data.generatedAt as number) ?? 0,  // 0 = backend no retornó el campo (no debería ocurrir)
+    generatedAt: (data.generatedAt as number) ?? 0,  // 0 = the service did not return the field (should not happen)
   }
 },
 

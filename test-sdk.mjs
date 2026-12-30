@@ -345,8 +345,8 @@ async function run() {
       const wrongProjectClient = new PQAuth(clientOptions({ localVerify: true, projectId: 'proj_wrong_for_test' }))
       const r = await wrongProjectClient.verify(userToken)
       if (r.valid) throw new Error('expected valid:false for token from a different project')
-      // No verificamos el mensaje exacto — debe ser indistinguible de INVALID_SIGNATURE
-      // para no revelar al caller si el token es de otro proyecto o está alterado.
+      // The exact message is not checked: it must be indistinguishable from INVALID_SIGNATURE,
+      // so the caller cannot tell another project's token from an altered one.
       pass('verify() local — token from a different project rejected (ISSUER_MISMATCH, indistinguishable message)')
     } catch (err) { fail('verify() local — issuer mismatch', err) }
   }
@@ -997,8 +997,8 @@ async function run() {
     log('dataMatches (tampered data)', String(vTampered.dataMatches))
     pass('zes.verify() — tampered data correctly reported as not matching')
 
-    // Misma data lógica, distinto orden de keys — debe seguir coincidiendo
-    // (canonicalización recursiva y determinística, independiente del orden).
+    // Same data with the keys in another order: it must still match
+    // (recursive, deterministic canonicalization).
     const reordered = { record_id: data.record_id, diagnosis: data.diagnosis, patient: data.patient }
     const v2 = await pq.zes.verify(r.token, reordered, r.salt)
     if (!v2.dataMatches) throw new Error('dataMatches is false for same data with reordered keys — canonicalization is not deterministic')
