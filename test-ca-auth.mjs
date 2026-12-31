@@ -110,7 +110,11 @@ for (const format of ['pqcert', 'x509']) {
 
   await refused('a revocation list of another CA', attempt(f, f.good, { crl: f.otherCrl }), 'INVALID_CRL')
   await refused('a list with a revocation removed', attempt(f, f.revoked, { crl: { ...clone(f.crl), revokedCerts: [] } }), 'INVALID_CRL')
-  await refused('a list older than accepted', attempt(f, f.good, { maxCrlAgeSeconds: -1 }), 'CRL_TOO_OLD')
+  await refused('a list older than accepted', attempt(f, f.good, { maxCrlAgeSeconds: 360 }), 'CRL_TOO_OLD')
+  await refused('an old list that names the certificate: revoked, however old', attempt(f, f.revoked, { maxCrlAgeSeconds: 360 }), 'CERT_REVOKED')
+  for (const [what, maxCrlAgeSeconds] of [['under 360', 359], ['negative', -1], ['not a number', NaN], ['a string', '3600']]) {
+    await refused(`a maxCrlAgeSeconds ${what}`, attempt(f, f.good, { maxCrlAgeSeconds }), 'INVALID_ARGUMENT')
+  }
 
   await refused('no challenge', attempt(f, f.good, { challenge: '' }), 'INVALID_ARGUMENT')
   await refused('no audience', attempt(f, f.good, { audience: undefined }), 'INVALID_ARGUMENT')

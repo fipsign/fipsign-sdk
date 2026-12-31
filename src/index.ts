@@ -427,7 +427,7 @@ export interface CaAuthenticateOptions {
    * with several roots, pass an array with the list of each CA.
    */
   crl?:              CaGetCrlResult | SignedCrl | (CaGetCrlResult | SignedCrl)[]
-  /** The oldest revocation list accepted, counted from the moment the CA signed it. Default 3600 (one hour). */
+  /** The oldest revocation list accepted, counted from the moment the CA signed it. Default 3600 (one hour), at least 360. */
   maxCrlAgeSeconds?: number
 }
 
@@ -959,12 +959,15 @@ export interface MandateEventsQueryResult {
   to:         number | null
 }
 
-/** The live end of the chain, signed by FIPSign at the moment of the export. Only present while the mandate is alive. */
+/**
+ * The end of the chain, signed by FIPSign: at the moment of the export while the mandate is alive (`source: 'live'`), or when
+ * its log was closed, before the mandate was deleted (`source: 'final'`; its signed text says `"final": true`).
+ */
 export interface MandateExportHead {
   seq:               number
   hash:              string
   at:                number
-  source:            'live'
+  source:            'live' | 'final'
   lastCheckpointSeq: number
   signed:            string
   signature:         string
@@ -1079,10 +1082,12 @@ export interface MandateExportCheck {
   checkpoints:   number
   /** Every event up to this seq is sealed by a verified checkpoint. */
   sealedThrough: number
-  /** The signed live head was there and matches the chain. */
+  /** The signed head was there and matches the chain: nothing was missing when it was signed (`head.at`). */
   headChecked:   boolean
-  /** The log starts at event 1, ends with a verified checkpoint that seals everything before it, and nothing follows. */
+  /** The log starts at event 1, ends with a verified checkpoint that seals everything before it, and the signed head says that nothing follows. */
   complete:      boolean
+  /** That head was signed when FIPSign closed the log, after the mandate was over: nothing was added later. */
+  final:         boolean
   /** How many of the `receipts` you passed are good and were found in the log as they say. 0 when you passed none. */
   receiptsMatched: number
 }
@@ -1882,6 +1887,14 @@ export function signChallenge(options: SignChallengeOptions): string {
 const CRL_RENEW_MS                = 5 * 60_000   // ask for the list again after this
 const CRL_ASK_GAP_MS              = 30_000       // while there is a list to work with, the least time between two requests for it
 const DEFAULT_MAX_CRL_AGE_SECONDS = 3_600
+// FIPSign serves a signed list for up to 5 minutes: asking for a younger one refuses certificates that are good.
+const MIN_MAX_CRL_AGE_SECONDS     = 360
+
+function requireCrlAge(value: unknown): void {
+  if (value !== undefined && !(typeof value === 'number' && value >= MIN_MAX_CRL_AGE_SECONDS)) {
+    throw new PQAuthError(`"maxCrlAgeSeconds" must be ${MIN_MAX_CRL_AGE_SECONDS} or more: a revocation list is up to 5 minutes old when it is downloaded`, 'INVALID_ARGUMENT')
+  }
+}
 
 // The list of one CA.
 class RevocationListCache {
@@ -2495,7 +2508,7 @@ async function compareMandateReceipts(
 async function checkMandateExport(pages: unknown, trust: MandateTrust, receipts: unknown[]): Promise<MandateExportCheck> {
   const empty = (problems: string[]): MandateExportCheck => ({
     valid: false, problems, notes: [], keyTrust: trust.keyTrust, projectId: '', mandateId: '',
-    events: 0, lastSeq: 0, checkpoints: 0, sealedThrough: 0, headChecked: false, complete: false, receiptsMatched: 0,
+    events: 0, lastSeq: 0, checkpoints: 0, sealedThrough: 0, headChecked: false, complete: false, final: false, receiptsMatched: 0,
   })
   const list = Array.isArray(pages) ? pages : [pages]
   if (list.length === 0 || !list.every(pg => isJsonObject(pg) && Array.isArray(pg.events) && typeof pg.projectId === 'string' && typeof pg.mandateId === 'string')) {
@@ -2547,8 +2560,9 @@ async function checkMandateExport(pages: unknown, trust: MandateTrust, receipts:
     sealedThrough = Math.max(sealedThrough, b.coversSeq)
   }
 
-  // 3. the signed head of the live chain, as it was when the export was made
+  // 3. the signed head: the end of the chain, as it was when the export was made or when the log was closed
   let headChecked = false
+  let headIsFinal = false
   const head = [...exportPages].reverse().find(pg => pg.head)?.head ?? null
   if (head) {
     const err    = checkMandateSeal(head as unknown as JsonObject, trust.trusted)
@@ -2557,13 +2571,15 @@ async function checkMandateExport(pages: unknown, trust: MandateTrust, receipts:
     else if ('error' in parsed) problems.push(`head: ${parsed.error}`)
     else {
       const s = parsed.statement
-      if (s.projectId !== projectId || s.mandateId !== mandateId || s.seq !== head.seq || s.hash !== head.hash || s.at !== head.at) {
-        problems.push('head: the signed statement is not about this mandate and this head')
-      }
+      const about = s.projectId === projectId && s.mandateId === mandateId && s.seq === head.seq && s.hash === head.hash && s.at === head.at
+      if (!about) problems.push('head: the signed statement is not about this mandate and this head')
       const at = bySeq.get(head.seq)
       if (!at) notes.push(`the signed head is event ${head.seq}, which is not in this export`)
       else if (at.hash !== head.hash) problems.push(`head: the event ${head.seq} in the export is not the one FIPSign holds (the history was changed)`)
-      else headChecked = true
+      else if (about) {
+        headChecked = true
+        headIsFinal = s.final === true
+      }
     }
   }
 
@@ -2575,14 +2591,21 @@ async function checkMandateExport(pages: unknown, trust: MandateTrust, receipts:
     problems.push(`head: FIPSign holds events up to ${head.seq}, the export ends at ${lastSeq}: events are missing at the end`)
   }
   // 4. the receipts the caller kept
+  // Where the log ends is proven only by the signed head. Without it what was passed can be right and still not be all.
+  if (lastPage.nextAfter !== null) notes.push(`these are not all the pages: the log goes on after event ${lastSeq}`)
+  else if (!head) notes.push(`there is no signed head: nothing proves that the log ends at event ${lastSeq}`)
   const compared = await compareMandateReceipts(receipts, trust.trusted, { projectId, mandateId, events, bySeq, allPages: lastPage.nextAfter === null })
   problems.push(...compared.problems)
   notes.push(...compared.notes)
 
+  // Only something signed can say that nothing follows: nextAfter is not.
+  const endsAtHead = headChecked && head?.seq === lastSeq && lastPage.nextAfter === null
+
   return {
     valid: problems.length === 0, problems, notes, keyTrust: trust.keyTrust,
     projectId, mandateId, events: events.length, lastSeq, checkpoints, sealedThrough, headChecked,
-    complete: events[0]?.seq === 1 && lastIsCheckpoint && sealedThrough === lastSeq - 1 && lastPage.nextAfter === null,
+    complete: events[0]?.seq === 1 && lastIsCheckpoint && sealedThrough === lastSeq - 1 && endsAtHead,
+    final: endsAtHead && headIsFinal,
     receiptsMatched: compared.matched,
   }
 }
@@ -2659,7 +2682,7 @@ async function runExportCheck(
 ): Promise<MandateExportCheck> {
   const failed = (keyTrust: MandateKeyTrust, problems: string[]): MandateExportCheck => ({
     valid: false, problems, notes: [], keyTrust, projectId: '', mandateId: '',
-    events: 0, lastSeq: 0, checkpoints: 0, sealedThrough: 0, headChecked: false, complete: false, receiptsMatched: 0,
+    events: 0, lastSeq: 0, checkpoints: 0, sealedThrough: 0, headChecked: false, complete: false, final: false, receiptsMatched: 0,
   })
   let keyTrust: MandateKeyTrust = 'pinned'
   try {
@@ -3797,6 +3820,7 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
         requireText(challenge, 'challenge')
         requireText(audience, 'audience')
         requireText(signature, 'signature')
+        requireCrlAge(options.maxCrlAgeSeconds)
         const roots = Array.isArray(rootCertificate) ? rootCertificate : [rootCertificate]
         ;({ holder, root } = await checkCertificate(certificate, roots))
       } catch (err) {
@@ -3839,11 +3863,12 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
         }
       }
       if (list === undefined) return refuse('INVALID_CRL', failure)
-      if (!(Date.now() / 1000 - generatedAt <= maxAge)) return refuse('CRL_TOO_OLD', `The revocation list is older than ${maxAge} seconds`)
+      // A revocation is never undone, so it counts however old the list is. A closed CA's list is never signed again.
       const entries = ('signature' in list ? list.revokedCerts : (list.raw as unknown as SignedCrl).revokedCerts)
       if (entries.some(e => e.certId === holder.certId || (holder.serial !== undefined && e.serial === holder.serial))) {
         return refuse('CERT_REVOKED', 'This certificate has been revoked')
       }
+      if (!(Date.now() / 1000 - generatedAt <= maxAge)) return refuse('CRL_TOO_OLD', `The revocation list is older than ${maxAge} seconds`)
 
       const { serial: _serial, algorithm: _algorithm, ...who } = holder
       return { valid: true, ...who }
@@ -4125,7 +4150,7 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
 
     /**
      * Permanently shrink a mandate: fewer actions, a lower budget, lower maximums or a maximum where there was none. Never
-     * the other way round; to widen it, emit a new mandate.
+     * the other way round; to widen it, emit a new mandate. Costs tokens.
      *
      * @example
      * await pqauth.mandate.narrow(id, ['read'])                                    // only the scope
@@ -4165,7 +4190,8 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
     /**
      * Revoke every mandate of an agent, or emitted by one issuer, up to now: for an agent that was compromised, or a person
      * who left. It holds from the moment it answers, however many mandates there are; the ones emitted afterwards are not
-     * affected. Needs a full-access API key. Free.
+     * affected. Needs a full-access API key. Free. The receipt is that of the last revoke-all of this target that ended a
+     * mandate: asking again, for instance because the answer was lost, gives it again.
      *
      * @example
      * const { receipt } = await pqauth.mandate.revokeAll({ agentId: 'payer' }, { reason: 'key leaked' })
@@ -4183,7 +4209,7 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
         body:   JSON.stringify({ action: 'suspend', ...changeFields(options) }),
       }, ['status']),
 
-    /** Reactivate a suspended mandate. */
+    /** Reactivate a suspended mandate. Costs tokens. */
     resume: (mandateId: string, options?: MandateChangeOptions): Promise<MandatePatchResult> =>
       this.request<MandatePatchResult>(`/mandate/${encodeURIComponent(mandateId)}`, {
         method: 'PATCH',
@@ -4291,7 +4317,8 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
 
     /**
      * One page of the export of a mandate: its events plus FIPSign's signature over the end of the chain at this moment (`head`)
-     * and the public keys of the project (`publicKeys`, the retired ones too). Free — no token cost.
+     * and the public keys of the project (`publicKeys`, the retired ones too). A signed export costs tokens, once however many
+     * pages it has. Once the mandate has been deleted the head is the one signed when its log was closed, and it is free.
      *
      * Use exportAll() to get every page, and verifyMandateExport() (or mandate.verifyExport()) to check them.
      */
@@ -4304,7 +4331,7 @@ getCrl: async (options: { keyId?: string; caId?: string } = {}): Promise<CaGetCr
     },
 
     /**
-     * Every page of the export of a mandate, in order, ready for verifyMandateExport(). Free — no token cost.
+     * Every page of the export of a mandate, in order, ready for verifyMandateExport(). It costs what one export() does.
      *
      * @example — keep the export and check it on your own machine
      * const pages = await pqauth.mandate.exportAll(mandate.id)

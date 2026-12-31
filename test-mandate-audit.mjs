@@ -251,6 +251,7 @@ e = await verifyMandateExport(EX1, { pinFingerprint: KEY_A.fingerprint })
 check('with only the fingerprint pinned (the key comes with the export)', e.valid && e.keyTrust === 'pinned' && e.checkpoints === 2, JSON.stringify(e))
 e = await verifyMandateExport(EX1[0], { publicKey: KEY_A.publicKey })
 check('the first page alone: valid, not complete, the checkpoint that covers it is there, the later ones are not', e.valid && !e.complete && e.events === 3, JSON.stringify(e))
+check('...and says that these are not all the pages', e.notes.some(n => /not all the pages/.test(n)), JSON.stringify(e.notes))
 e = await verifyMandateExport(EX1)
 check('no key: not valid, nothing is trusted', !e.valid && /no key to trust/.test(e.problems[0]) && e.events === 0, JSON.stringify(e))
 e = await verifyMandateExport(EX1, { publicKey: KEY_B.publicKey })
@@ -324,6 +325,7 @@ await badExport('a checkpoint with a signature that is not its own', x, /prevHas
 x = clone(EX2); x[2].head = null; x[1].head = null; x[0].head = null
 e = await verifyMandateExport(x, { pinFingerprint: [KEY_A.fingerprint, KEY_B.fingerprint] })
 check('an export without a head is still checked (chain and checkpoints), with no head verified', e.valid && !e.headChecked && e.checkpoints === 2, JSON.stringify(e))
+check('...and says that nothing proves where it ends', e.notes.some(n => /no signed head/.test(n)), JSON.stringify(e.notes))
 x = clone(EX2); x.forEach(p => { p.events = p.events.filter(ev => ev.seq > 4) })
 e = await verifyMandateExport(x, { pinFingerprint: [KEY_A.fingerprint, KEY_B.fingerprint] })
 check('an export that starts at event 5 (events 1..4 not part of it): a note, not a failure; the later chain and checkpoint still check', e.valid && e.notes.some(n => /starts at event 5/.test(n)) && e.notes.some(n => /checkpoint 5 covers event 4/.test(n)) && e.checkpoints === 1 && !e.complete, JSON.stringify(e))
@@ -416,6 +418,18 @@ for (const algorithm of ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87']) {
   const cut = pagesOf(P, M, longer, 100); cut[0].events = cut[0].events.slice(0, 7); cut[0].count = 7
   e = await verifyMandateExport(cut, { publicKey: P.publicKey })
   check('events cut off the end while the head is further on: not valid', !e.valid && e.problems.some(p => /events are missing at the end/.test(p)), JSON.stringify(e.problems))
+
+  // The head signed when a log is closed, before the mandate is deleted: "final": true inside the signed text.
+  const end    = events[events.length - 1]
+  const signed = ser({ v: 1, kind: 'mandate.export', projectId: P.projectId, mandateId: M, seq: end.seq, hash: end.hash, at: end.at + 1, final: true })
+  const closed = [{ ...pagesOf(P, M, events, 100)[0], head: { seq: end.seq, hash: end.hash, at: end.at + 1, source: 'final', lastCheckpointSeq: end.seq, signed, signature: P.signRaw(signed), algorithm: P.algorithm, keyFingerprint: P.fingerprint } }]
+  e = await verifyMandateExport(closed, { publicKey: P.publicKey })
+  check('a closed log with its final head: valid, complete and final', e.valid && e.complete && e.final && e.headChecked, JSON.stringify(e))
+  e = await verifyMandateExport(pagesOf(P, M, events, 100), { publicKey: P.publicKey })
+  check('the head of a live mandate: complete, not final', e.valid && e.complete && !e.final, JSON.stringify(e))
+  const trimmed = [{ ...closed[0], events: events.slice(0, 4), count: 4, nextAfter: null, head: null }]
+  e = await verifyMandateExport(trimmed, { publicKey: P.publicKey })
+  check('cut off right after a checkpoint, head removed and marked as the last page: valid, never complete', e.valid && !e.complete && !e.final && e.sealedThrough === 3, JSON.stringify(e))
   const mid = clone(pages); mid[0].events.splice(2, 2)
   e = await verifyMandateExport(mid, { publicKey: P.publicKey })
   check('events missing in the middle: not valid', !e.valid && e.problems.some(p => /does not follow/.test(p)), JSON.stringify(e.problems))
