@@ -98,6 +98,9 @@ check('verify with everything: all three fields, correlationId as given', q.body
 r = await stubbed([{ http: 403, body: { result: 'denied', reason: 'scope_not_authorized', receipt: RECEIPT_STUB } }], () => pq.mandate.verify(TOKEN, 'act', 1, { receipt: true }))
 check('a denied verify keeps the receipt of the answer, and failure is rejected', r.out.result === 'denied' && r.out.failure === 'rejected' && r.out.receipt?.event.hash === RECEIPT_STUB.event.hash, JSON.stringify(r.out))
 
+r = await stubbed([{ http: 403, body: { result: 'denied', reason: 'scope_not_authorized', receiptOmitted: 'denial_limit_reached' } }], () => pq.mandate.verify(TOKEN, 'act', 1, { receipt: true }))
+check('a denied verify without its receipt says why: receiptOmitted as the answer has it', r.out.receiptOmitted === 'denial_limit_reached' && r.out.receipt === undefined && r.out.failure === 'rejected', JSON.stringify(r.out))
+
 const patchBody = async (fn) => (await stubbed([{ success: true, id: 'mdt_1', status: 'active' }], fn)).requests[0]
 q = await patchBody(() => pq.mandate.suspend('mdt_1'))
 check('suspend with no options: PATCH body is exactly {action}', q.method === 'PATCH' && q.url === '/mandate/mdt_1' && q.raw === '{"action":"suspend"}', q.raw)

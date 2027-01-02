@@ -639,6 +639,15 @@ export type MandateDenyReason =
  */
 export type MandateVerifyFailure = VerifyFailure | 'outcome_unknown'
 
+/**
+ * Why a receipt asked for with `receipt: true` is not in a denial.
+ *
+ * - `'token_quota_exhausted'` The receipt of a denial costs tokens and there were none.
+ * - `'denial_limit_reached'`  Past the first 20 denials of that reason in an hour, per mandate, denials are only counted, so
+ *                             there is no event to sign. Nothing is charged.
+ */
+export type MandateReceiptOmitted = 'token_quota_exhausted' | 'denial_limit_reached'
+
 export interface MandateVerifyResult {
   result:               'granted' | 'denied'
   reason?:              MandateDenyReason | (string & {})
@@ -693,6 +702,8 @@ export interface MandateVerifyResult {
   }
   /** Only with `receipt: true` in the options, and only when FIPSign recorded the call (granted, or denied by a mandate check). */
   receipt?: MandateReceipt
+  /** Only on a denial of a call that asked for a receipt: why there is none (0.42.0). The answer to the call is the same. */
+  receiptOmitted?: MandateReceiptOmitted | (string & {})
 }
 
 export interface MandateVerifyOptions {
